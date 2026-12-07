@@ -5,7 +5,10 @@ from enum import Enum
 from typing import Dict, Any, List, Optional, Tuple
 import pandas as pd
 
-from src.api.deriv_client import DerivClient
+try:
+    from src.api.deriv_client import DerivClient
+except ImportError:
+    DerivClient = None
 from src.config import config
 
 logger = logging.getLogger("MARKET")
@@ -68,8 +71,20 @@ class CryptoMarketDataEngine:
         "4h": 14400,
     }
 
-    def __init__(self, client: Optional[DerivClient] = None):
-        self.client = client or DerivClient()
+    def __init__(self, binance_client: Optional[Any] = None, client: Optional[Any] = None):
+        if binance_client is not None:
+            self.binance_client = binance_client
+        elif client is not None and hasattr(client, "request"):
+            self.binance_client = None
+        elif client is None:
+            try:
+                from src.api.binance_client import BinanceClient
+                self.binance_client = BinanceClient()
+            except Exception:
+                self.binance_client = None
+        else:
+            self.binance_client = client
+        self.client = client
 
         # Bounded buffers: candles_buffer[symbol][timeframe] = List[Candle]
         self.candles_buffer: Dict[str, Dict[str, List[Candle]]] = {}
@@ -80,6 +95,7 @@ class CryptoMarketDataEngine:
         self.previous_price: Dict[str, float] = {}
         self.tick_count: Dict[str, int] = {}
         self.last_tick_timestamp: Dict[str, float] = {}
+        self.last_sync_time: Dict[str, float] = {}
         self.recent_tick_times: Dict[str, List[float]] = {}  # for ticks/min calculation
         self.price_buffer: Dict[str, List[float]] = {}        # bounded tick price history (max 1000)
 
@@ -94,6 +110,7 @@ class CryptoMarketDataEngine:
             self.previous_price[symbol] = 0.0
             self.tick_count[symbol] = 0
             self.last_tick_timestamp[symbol] = 0.0
+            self.last_sync_time[symbol] = 0.0
             self.recent_tick_times[symbol] = []
             self.price_buffer[symbol] = []
 
@@ -176,13 +193,35 @@ class CryptoMarketDataEngine:
         self.recent_tick_times[symbol] = [t for t in self.recent_tick_times[symbol] if (now - t) <= 60.0]
         return float(len(self.recent_tick_times[symbol]))
 
+    def process_binance_kline(self, kline_msg: Dict[str, Any]) -> bool:
+        """
+        Process a Binance WebSocket kline message (single stream or combined stream).
+        """
+        data = kline_msg.get("data", kline_msg)
+        k = data.get("k")
+        if not k:
+            return False
+        symbol = str(k.get("s", "")).upper()
+        close_price = float(k.get("c", 0.0))
+        epoch_time = float(k.get("t", 0)) / 1000.0 if k.get("t") else time.time()
+        return self.process_tick(symbol, close_price, epoch_time)
+
     async def preload_historical_candles(
         self,
         symbols: List[str],
         timeframes: Optional[List[str]] = None,
         count: int = 100
     ):
-        """Fetch historical candles via Deriv ticks_history API to warm up buffers."""
+        """Fetch historical candles to warm up buffers (using Binance REST API if available)."""
+        if self.binance_client is not None:
+            await self.preload_binance_candles(
+                self.binance_client,
+                symbols=symbols,
+                timeframes=timeframes,
+                limit=count
+            )
+            return
+
         target_tfs = timeframes or ["1m", "5m", "15m", "30m", "1h", "4h"]
         logger.info(f"[MARKET] Preloading historical candles for {len(symbols)} symbols across {target_tfs}...")
 
@@ -224,7 +263,9 @@ class CryptoMarketDataEngine:
                     self.candles_buffer[sym][tf] = parsed_candles[-self.max_candle_buffer:]
                     if parsed_candles:
                         self.last_price[sym] = parsed_candles[-1].close
-                        self.last_tick_timestamp[sym] = parsed_candles[-1].timestamp
+                        self.last_sync_time[sym] = time.time()
+                        if tf == "1m":
+                            self.last_tick_timestamp[sym] = parsed_candles[-1].timestamp
 
                     if len(parsed_candles) >= 20:
                         self.readiness[sym][tf] = TimeframeReadiness.READY
@@ -239,8 +280,65 @@ class CryptoMarketDataEngine:
 
         logger.info("[MARKET] Historical candles preloading complete.")
 
+    async def preload_binance_candles(
+        self,
+        binance_client: Any,
+        symbols: List[str],
+        timeframes: Optional[List[str]] = None,
+        limit: int = 100
+    ):
+        """Fetch historical klines concurrently from Binance REST API to warm up buffers."""
+        target_tfs = timeframes or ["1m", "5m", "15m", "30m", "1h", "4h"]
+        tf_to_interval = {"1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1h": "1h", "4h": "4h"}
+        logger.info(f"[MARKET] Preloading Binance candles for {len(symbols)} symbols across {target_tfs}...")
+
+        for sym in symbols:
+            self._init_symbol(sym)
+
+        async def _fetch_one(sym: str, tf: str):
+            interval = tf_to_interval.get(tf, "15m")
+            try:
+                raw_klines = await binance_client.get_klines(sym, interval=interval, limit=limit)
+                parsed_candles = []
+                for k in raw_klines:
+                    candle = Candle(
+                        timestamp=int(k[0] // 1000),
+                        open_price=float(k[1]),
+                        high=float(k[2]),
+                        low=float(k[3]),
+                        close=float(k[4]),
+                        tick_count=int(k[8]) if len(k) > 8 else 1,
+                        complete=True
+                    )
+                    parsed_candles.append(candle)
+
+                self.candles_buffer[sym][tf] = parsed_candles[-self.max_candle_buffer:]
+                if parsed_candles:
+                    if self.last_price[sym] == 0.0 or tf == "1m":
+                        self.last_price[sym] = parsed_candles[-1].close
+                    self.last_sync_time[sym] = time.time()
+                    if tf == "1m":
+                        self.last_tick_timestamp[sym] = parsed_candles[-1].timestamp
+                    self.readiness[sym][tf] = TimeframeReadiness.READY
+            except Exception as err:
+                logger.warning(f"[MARKET] Could not preload Binance klines for {sym} ({tf}): {err}")
+                self.readiness[sym][tf] = TimeframeReadiness.INSUFFICIENT_DATA
+
+        tasks = [
+            _fetch_one(sym, tf)
+            for sym in symbols
+            for tf in target_tfs
+        ]
+        await asyncio.gather(*tasks)
+        logger.info("[MARKET] Binance candles preloading complete.")
+
+    def get_last_price(self, symbol: str) -> float:
+        """Get last known price for a symbol."""
+        return self.last_price.get(symbol, 0.0)
+
     def get_candles(self, symbol: str, timeframe: str = "1m") -> List[Candle]:
         return self.candles_buffer.get(symbol, {}).get(timeframe, [])
+
 
     def get_dataframe(self, symbol: str, timeframe: str = "1m") -> pd.DataFrame:
         candles = self.get_candles(symbol, timeframe)
@@ -251,3 +349,39 @@ class CryptoMarketDataEngine:
         df = pd.DataFrame(data)
         df["datetime"] = pd.to_datetime(df["timestamp"], unit="s", utc=True)
         return df
+
+    def get_stream_health(self, symbol: str) -> Dict[str, Any]:
+        """
+        Calculates live stream health and candle freshness for a symbol.
+        Detects stale data (> 360s without candle update or missing data).
+        """
+        now = time.time()
+        last_sync = self.last_sync_time.get(symbol, 0.0)
+        seconds_since_sync = (now - last_sync) if last_sync > 0 else 9999.0
+        is_healthy = seconds_since_sync < 360.0
+
+        recent_ticks = [t for t in self.recent_tick_times.get(symbol, []) if (now - t) < 60]
+        self.recent_tick_times[symbol] = recent_ticks
+
+        ready = all(
+            self.readiness.get(symbol, {}).get(tf) == TimeframeReadiness.READY
+            for tf in ["15m", "1h"]
+        )
+
+        state = "HEALTHY" if (is_healthy and ready) else ("STALE" if not is_healthy else "WARMING_UP")
+
+        return {
+            "symbol": symbol,
+            "state": state,
+            "is_healthy": is_healthy and ready,
+            "seconds_since_last_tick": round(seconds_since_sync, 1),
+            "data_recency_sec": round(seconds_since_sync, 1),
+            "ticks_in_last_60s": len(recent_ticks),
+            "candles_ready": ready,
+            "features_ready": ready,
+            "regime_ready": ready,
+            "strategy_ready": ready,
+            "consensus_ready": ready,
+            "live_ready": is_healthy and ready,
+        }
+

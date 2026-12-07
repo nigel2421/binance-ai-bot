@@ -45,7 +45,7 @@ class CryptoPaperTradeEngine:
         self.trade_journal = trade_journal
         self.min_opportunity_score = min_opportunity_score
         self.contract_selector = CryptoContractSelector()
-        self.telegram_notifier = telegram_notifier or TelegramNotifier()
+        self.telegram_notifier = telegram_notifier  # Explicit only — main.py owns notifications
 
     async def evaluate_and_execute(
         self,
@@ -221,6 +221,8 @@ class CryptoPaperTradeEngine:
         )
 
         self.trade_journal.log_record(record)
+        # Deduct stake immediately so balance reflects committed capital on every notification
+        self.risk_manager.record_pnl(-econ.ask_price)
         self.risk_manager.open_positions[symbol] = {
             "record_id": record_id,
             "stake": econ.ask_price,
@@ -244,6 +246,7 @@ class CryptoPaperTradeEngine:
                     payout=econ.payout,
                     score=score,
                     ev=ev_result.ev,
+                    balance=self.risk_manager.balance,
                 )
             except Exception as err:
                 logger.error(f"[PAPER_TRADE_ENGINE] Failed to dispatch Telegram trade notification: {err}")
@@ -274,25 +277,29 @@ class CryptoPaperTradeEngine:
                 elif c_type in ("PUT", "MULTDOWN", "LOWER"):
                     won = current_spot < rec.spot_entry
 
-                pnl = (rec.payout - rec.ask_price) if won else -rec.ask_price
+                # net_pnl is the human-readable net profit (stored in DB & shown in Telegram)
+                # balance_delta is what we add to in-memory balance:
+                #   stake was already deducted on open, so WIN = add full payout; LOST = add 0
+                net_pnl = (rec.payout - rec.ask_price) if won else -rec.ask_price
+                balance_delta = rec.payout if won else 0.0
                 status = "WON" if won else "LOST"
 
                 self.trade_journal.update_settlement(
                     record_id=rec.record_id,
                     status=status,
                     spot_exit=current_spot,
-                    pnl=pnl,
+                    pnl=net_pnl,  # Store net PnL in DB
                 )
-                self.risk_manager.record_pnl(pnl)
+                self.risk_manager.record_pnl(balance_delta)  # Add payout (stake already deducted on open)
                 if sym in self.risk_manager.open_positions:
                     del self.risk_manager.open_positions[sym]
 
                 rec.status = status
                 rec.spot_exit = current_spot
-                rec.pnl = pnl
+                rec.pnl = net_pnl  # Expose net PnL for main.py notification
                 rec.settled_at = now
                 settled_records.append(rec)
-                logger.info(f"[PAPER_TRADE_ENGINE] Settled PAPER TRADE {rec.record_id} ({sym}): {status} (PnL ${pnl:.2f}, Spot {rec.spot_entry} -> {current_spot})")
+                logger.info(f"[PAPER_TRADE_ENGINE] Settled PAPER TRADE {rec.record_id} ({sym}): {status} (Net PnL ${net_pnl:.2f}, Spot {rec.spot_entry} -> {current_spot})")
 
                 if self.telegram_notifier and self.telegram_notifier.enabled:
                     try:
@@ -300,9 +307,10 @@ class CryptoPaperTradeEngine:
                             record_id=rec.record_id,
                             symbol=sym,
                             status=status,
-                            pnl=pnl,
+                            pnl=net_pnl,
                             spot_entry=rec.spot_entry,
                             spot_exit=current_spot,
+                            balance=self.risk_manager.balance,
                         )
                     except Exception as err:
                         logger.error(f"[PAPER_TRADE_ENGINE] Failed to dispatch Telegram settlement notification: {err}")

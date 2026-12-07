@@ -2,9 +2,7 @@ module.exports = {
   apps: [
     {
       name: 'deriv-crypto-ai-bot',
-      script: 'main.py',
-      args: '--paper 3600',
-      interpreter: 'python',
+      script: 'run_bot.js',
       autorestart: true,
       watch: false,
       max_memory_restart: '1G',

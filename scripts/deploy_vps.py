@@ -11,7 +11,7 @@ import paramiko
 HOST = "158.220.102.37"
 USER = "root"
 PASS = "7EfOJ1iTE4xjz7KJ5lvCM7ZJPv"
-TARGET_DIR = "/bot"
+TARGET_DIR = "/binance"
 LOCAL_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 EXCLUDE_DIRS = {
@@ -96,10 +96,9 @@ def main():
     sftp.close()
     print("[SUCCESS] All project files uploaded.")
 
-    # 3. Check for docker-compose or systemd service or pm2 / daemon script
-    print("[INFO] Restarting bot service / daemon on VPS...")
-    # Restart docker compose stack if docker compose is present, or systemctl restart
-    cmd = f"export PATH=$PATH:/usr/bin:/usr/local/bin && cd {TARGET_DIR} && if [ -f docker-compose.yml ]; then docker compose down && docker compose up --build -d; elif systemctl is-active --quiet deriv-bot; then systemctl restart deriv-bot; elif pgrep -f run_bot_daemon.py; then pkill -f run_bot_daemon.py && nohup python3 scripts/run_bot_daemon.py > daemon.log 2>&1 & else nohup python3 scripts/run_bot_daemon.py > daemon.log 2>&1 & fi"
+    # 3. Restart bot and web services
+    print("[INFO] Restarting bot service and web dashboard on VPS...")
+    cmd = "systemctl daemon-reload && systemctl restart deriv-bot.service deriv-bot-web.service"
     run_ssh_cmd(ssh, cmd, ignore_errors=True)
 
     # 4. Tail recent logs to verify output

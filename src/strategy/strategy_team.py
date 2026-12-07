@@ -31,6 +31,7 @@ from src.agents.crypto_momentum_agent import CryptoMomentumAgent
 from src.agents.crypto_breakout_agent import CryptoBreakoutAgent
 from src.agents.crypto_mean_reversion_agent import CryptoMeanReversionAgent
 from src.agents.crypto_structure_agent import CryptoStructureAgent
+from src.agents.crypto_news_sentiment_agent import CryptoNewsSentimentAgent
 
 from src.strategy.signal import StrategySignal, RejectionReason
 from src.strategy.regime_router import StrategyRegimeRouter
@@ -52,13 +53,14 @@ class CryptoStrategyTeam:
         self.router = router or StrategyRegimeRouter()
         self.signal_bus = signal_bus or SignalBus()
 
-        # Instantiate 5 independent strategy specialists
+        # Instantiate 6 independent strategy specialists
         self.agents: Dict[str, BaseStrategyAgent] = {
             "CryptoTrendAgent": CryptoTrendAgent(),
             "CryptoMomentumAgent": CryptoMomentumAgent(),
             "CryptoBreakoutAgent": CryptoBreakoutAgent(),
             "CryptoMeanReversionAgent": CryptoMeanReversionAgent(),
             "CryptoStructureAgent": CryptoStructureAgent(),
+            "CryptoNewsSentimentAgent": CryptoNewsSentimentAgent(),
         }
 
     def evaluate_market(

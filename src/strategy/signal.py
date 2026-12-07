@@ -17,6 +17,7 @@ class SignalDirection(str, Enum):
     BEARISH = "BEARISH"
     NEUTRAL = "NEUTRAL"
     ABSTAIN = "ABSTAIN"
+    CONFLICTED = "CONFLICTED"
 
 
 class SignalStatus(str, Enum):

@@ -15,6 +15,7 @@ logger = logging.getLogger("BinanceClient")
 class BinanceClient:
     """
     Asynchronous REST & WebSocket client for Binance API (Spot / Futures).
+    Includes automatic clock synchronization with Binance REST servers.
     """
 
     def __init__(
@@ -33,6 +34,8 @@ class BinanceClient:
         self.ws_connection = None
         self.is_connected = False
         self._running = False
+        self.time_offset = 0
+        self._last_time_sync = 0
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self.session is None or self.session.closed:
@@ -49,6 +52,40 @@ class BinanceClient:
             query_string.encode("utf-8"),
             hashlib.sha256
         ).hexdigest()
+
+    async def ping(self) -> Dict[str, Any]:
+        """Test connectivity to Binance REST API."""
+        session = await self._get_session()
+        url = f"{self.rest_url}/api/v3/ping"
+        async with session.get(url) as response:
+            response.raise_for_status()
+            return await response.json()
+
+    async def get_server_time(self) -> int:
+        """Fetch current Binance server timestamp in milliseconds."""
+        session = await self._get_session()
+        url = f"{self.rest_url}/api/v3/time"
+        async with session.get(url) as response:
+            response.raise_for_status()
+            data = await response.json()
+            return int(data.get("serverTime", int(time.time() * 1000)))
+
+    async def sync_time(self) -> int:
+        """Calculate clock offset between local machine and Binance servers."""
+        try:
+            server_time = await self.get_server_time()
+            local_time = int(time.time() * 1000)
+            self.time_offset = server_time - local_time
+            self._last_time_sync = time.time()
+            logger.info(f"[BinanceClient] Clock synchronized with Binance. Offset: {self.time_offset}ms")
+            return self.time_offset
+        except Exception as e:
+            logger.warning(f"[BinanceClient] Could not sync time with Binance: {e}")
+            return 0
+
+    def get_timestamp(self) -> int:
+        """Returns clock-synchronized timestamp in milliseconds."""
+        return int(time.time() * 1000) + self.time_offset
 
     async def get_exchange_info(self) -> Dict[str, Any]:
         """Fetch exchange metadata including active symbols, status, precisions, and filters."""
@@ -81,17 +118,87 @@ class BinanceClient:
             response.raise_for_status()
             return await response.json()
 
-    async def get_account_info(self, recv_window: int = 10000) -> Dict[str, Any]:
-        """Fetch private account metadata and balances using signed API request."""
+    async def get_account_info(self, recv_window: int = 60000) -> Dict[str, Any]:
+        """Fetch private account metadata and balances using signed API request with clock sync."""
+        if self._last_time_sync == 0 or (time.time() - self._last_time_sync) > 3600:
+            await self.sync_time()
+
         session = await self._get_session()
         params = {
             "recvWindow": recv_window,
-            "timestamp": int(time.time() * 1000),
+            "timestamp": self.get_timestamp(),
         }
         query_string = "&".join([f"{k}={v}" for k, v in sorted(params.items())])
         sig = self._generate_signature(params)
         url = f"{self.rest_url}/api/v3/account?{query_string}&signature={sig}"
         async with session.get(url) as response:
+            if response.status != 200:
+                err_text = await response.text()
+                # If timestamp drift detected, resynchronize immediately and retry once
+                if "-1021" in err_text:
+                    logger.warning("[BinanceClient] Clock drift detected (-1021). Resyncing clock with Binance...")
+                    await self.sync_time()
+                    params["timestamp"] = self.get_timestamp()
+                    query_string = "&".join([f"{k}={v}" for k, v in sorted(params.items())])
+                    params_sig = self._generate_signature(params)
+                    retry_url = f"{self.rest_url}/api/v3/account?{query_string}&signature={params_sig}"
+                    async with session.get(retry_url) as retry_response:
+                        retry_response.raise_for_status()
+                        return await retry_response.json()
+                response.raise_for_status()
+    async def get_account_info(self, recv_window: int = 60000) -> Dict[str, Any]:
+        """Fetch current Binance spot account information including all asset balances."""
+        if self._last_time_sync == 0:
+            await self.sync_time()
+
+        session = await self._get_session()
+        params = {
+            "recvWindow": recv_window,
+            "timestamp": self.get_timestamp(),
+        }
+        query_string = "&".join([f"{k}={v}" for k, v in sorted(params.items())])
+        sig = self._generate_signature(params)
+        url = f"{self.rest_url}/api/v3/account?{query_string}&signature={sig}"
+        async with session.get(url) as response:
+            if response.status == 400:
+                err_data = await response.json()
+                if err_data.get("code") == -1021:
+                    await self.sync_time()
+                    params["timestamp"] = self.get_timestamp()
+                    query_string = "&".join([f"{k}={v}" for k, v in sorted(params.items())])
+                    sig = self._generate_signature(params)
+                    url = f"{self.rest_url}/api/v3/account?{query_string}&signature={sig}"
+                    async with session.get(url) as retry_resp:
+                        retry_resp.raise_for_status()
+                        return await retry_resp.json()
+            response.raise_for_status()
+            return await response.json()
+
+    async def place_test_order(
+        self,
+        symbol: str,
+        side: str,
+        order_type: str = "MARKET",
+        quantity: float = 0.001,
+        recv_window: int = 60000
+    ) -> Dict[str, Any]:
+        """Test new order creation without execution (Binance Test Order endpoint)."""
+        if self._last_time_sync == 0:
+            await self.sync_time()
+
+        session = await self._get_session()
+        params = {
+            "symbol": symbol.upper(),
+            "side": side.upper(),
+            "type": order_type.upper(),
+            "quantity": quantity,
+            "recvWindow": recv_window,
+            "timestamp": self.get_timestamp(),
+        }
+        query_string = "&".join([f"{k}={v}" for k, v in sorted(params.items())])
+        sig = self._generate_signature(params)
+        url = f"{self.rest_url}/api/v3/order/test?{query_string}&signature={sig}"
+        async with session.post(url) as response:
             response.raise_for_status()
             return await response.json()
 
@@ -117,7 +224,7 @@ class BinanceClient:
         retry_delay = 2
         while self._running:
             try:
-                async with websockets.connect(ws_endpoint, ping_interval=20, ping_timeout=10) as ws:
+                async with websockets.connect(ws_endpoint, ping_interval=None, ping_timeout=None) as ws:
                     self.ws_connection = ws
                     self.is_connected = True
                     logger.info("Binance WebSocket stream established successfully.")
@@ -150,3 +257,6 @@ class BinanceClient:
             await self.session.close()
         self.is_connected = False
         logger.info("BinanceClient closed.")
+
+    disconnect = close
+

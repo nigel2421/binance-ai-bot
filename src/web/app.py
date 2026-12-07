@@ -25,7 +25,7 @@ from src.analytics.strategy_reputation import StrategyReputationEngine
 from src.analytics.funnel_analytics import TradeFunnelAnalytics
 from src.analytics.scorecards import ScorecardEngine
 from src.analytics.dataset_maturation import DatasetMaturationEngine
-from src.utils.telegram_notifier import TelegramNotifier
+from src.utils.telegram_notifier import TelegramNotifier, get_usd_to_kes_rate
 from src.execution.trade_journal import CryptoTradeJournal, JournalRecord
 
 logger = logging.getLogger("WEB_SERVER")
@@ -33,15 +33,36 @@ logger = logging.getLogger("WEB_SERVER")
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 
+_records_cache = {
+    "mtime": 0.0,
+    "cached_at": 0.0,
+    "records": []
+}
+
 def _load_journal_records(db_path: str = "config/trade_journal.db") -> List[JournalRecord]:
     if not os.path.exists(db_path):
         return []
+    
+    now = time.time()
     try:
-        with sqlite3.connect(db_path) as conn:
+        mtime = os.path.getmtime(db_path)
+    except Exception:
+        mtime = 0.0
+
+    if _records_cache["records"] and (now - _records_cache["cached_at"] < 5.0 or mtime == _records_cache["mtime"]):
+        return _records_cache["records"]
+
+    try:
+        try:
+            conn = sqlite3.connect(db_path, timeout=5.0)
+        except sqlite3.OperationalError:
+            abs_p = os.path.abspath(db_path).replace("\\", "/")
+            conn = sqlite3.connect(f"file:{abs_p}?immutable=1", uri=True, timeout=5.0)
+        with conn:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM journal_records ORDER BY timestamp DESC")
             rows = cursor.fetchall()
-            return [
+            records = [
                 JournalRecord(
                     record_id=r[0], record_type=r[1], timestamp=r[2], symbol=r[3],
                     direction=r[4], contract_type=r[5], duration=r[6], duration_unit=r[7],
@@ -51,9 +72,13 @@ def _load_journal_records(db_path: str = "config/trade_journal.db") -> List[Jour
                     pnl=r[19], settled_at=r[20]
                 ) for r in rows
             ]
+            _records_cache["mtime"] = mtime
+            _records_cache["cached_at"] = now
+            _records_cache["records"] = records
+            return records
     except Exception as err:
         logger.error(f"[WEB_SERVER] Error loading journal records: {err}")
-        return []
+        return _records_cache["records"] or []
 
 
 _kes_rate_cache = {"rate": 129.50, "timestamp": 0}
@@ -256,11 +281,27 @@ async def handle_action_test_telegram(request: web.Request) -> web.Response:
     notifier = TelegramNotifier()
     if not notifier.enabled:
         return web.json_response({"success": False, "error": "Telegram credentials not configured in .env"}, status=400)
-    success = notifier.notify_alert(
-        title="DASHBOARD TEST ALERT",
-        message="🤖 Test notification dispatched from Web Dashboard at http://158.220.102.37/!",
-        level="INFO"
+    rate = get_usd_to_kes_rate()
+    balance = 1000.0
+    try:
+        with sqlite3.connect("config/trade_journal.db") as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT SUM(pnl) FROM journal_records WHERE record_type = 'PAPER_TRADE' AND record_id NOT LIKE 'rec_mat_%'")
+            row = cursor.fetchone()
+            if row and row[0] is not None:
+                balance += float(row[0])
+    except Exception:
+        pass
+    balance_kes = balance * rate
+    msg = (
+        "🤖 <b>BINANCE AI BOT</b> | 🚀 <b>Web Dashboard Alert</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Test notification dispatched from Web Dashboard.\n"
+        f"• <b>Account Balance:</b> <b>${balance:,.2f} (Ksh {balance_kes:,.2f})</b>\n"
+        f"• <b>USD/KES Rate:</b> <code>1 USD = Ksh {rate:.2f}</code>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━"
     )
+    success = notifier.send_message(msg, parse_mode="HTML")
     return web.json_response({"success": success})
 
 
@@ -304,21 +345,25 @@ async def handle_index(request: web.Request) -> web.FileResponse:
 
 def create_app() -> web.Application:
     app = web.Application()
-    app.router.add_get("/", handle_index)
-    app.router.add_get("/binance", handle_index)
-    app.router.add_get("/binance/", handle_index)
-    app.router.add_get("/api/status", handle_status)
-    app.router.add_get("/api/markets", handle_markets)
-    app.router.add_get("/api/performance", handle_performance)
-    app.router.add_get("/api/strategies", handle_strategies)
-    app.router.add_get("/api/funnel", handle_funnel)
-    app.router.add_get("/api/journal", handle_journal)
-    app.router.add_get("/api/binance-balance", handle_binance_balance)
-    app.router.add_post("/api/actions/seed-history", handle_action_seed_history)
-    app.router.add_post("/api/actions/test-telegram", handle_action_test_telegram)
+    
+    prefixes = ["", "/binance"]
+    for prefix in prefixes:
+        app.router.add_get(f"{prefix}/", handle_index)
+        if prefix:
+            app.router.add_get(prefix, handle_index)
+        app.router.add_get(f"{prefix}/api/status", handle_status)
+        app.router.add_get(f"{prefix}/api/markets", handle_markets)
+        app.router.add_get(f"{prefix}/api/performance", handle_performance)
+        app.router.add_get(f"{prefix}/api/strategies", handle_strategies)
+        app.router.add_get(f"{prefix}/api/funnel", handle_funnel)
+        app.router.add_get(f"{prefix}/api/journal", handle_journal)
+        app.router.add_get(f"{prefix}/api/binance-balance", handle_binance_balance)
+        app.router.add_post(f"{prefix}/api/actions/seed-history", handle_action_seed_history)
+        app.router.add_post(f"{prefix}/api/actions/test-telegram", handle_action_test_telegram)
     
     if os.path.exists(STATIC_DIR):
         app.router.add_static("/static/", STATIC_DIR, show_index=True)
+        app.router.add_static("/binance/static/", STATIC_DIR, show_index=True)
         
     return app
 

@@ -6,7 +6,9 @@ from src.config import config
 
 
 @pytest.mark.asyncio
-async def test_buy_request_raises_safety_violation():
+async def test_buy_request_raises_safety_violation(monkeypatch):
+    monkeypatch.setattr(config, "dry_run", True)
+    monkeypatch.setattr(config, "live_trading", False)
     client = DerivClient()
     
     # Verify safety lock is active

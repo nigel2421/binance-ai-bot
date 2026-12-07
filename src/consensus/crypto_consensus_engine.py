@@ -81,6 +81,12 @@ FEATURE_FAMILY_MAP = {
     "break_of_structure_bearish": "STRUCTURE",
     "price_holding_above_support": "STRUCTURE",
     "price_holding_below_resistance": "STRUCTURE",
+    "news_sentiment_score": "SENTIMENT",
+    "news_sentiment_bullish": "SENTIMENT",
+    "news_sentiment_bearish": "SENTIMENT",
+    "breaking_news_impact": "SENTIMENT",
+    "macro_risk_bias": "SENTIMENT",
+    "news_volatility_warning": "VOLATILITY",
 }
 
 
@@ -163,6 +169,7 @@ class CryptoConsensusEngine:
             "CryptoBreakoutAgent": 1.0,
             "CryptoMeanReversionAgent": 1.0,
             "CryptoStructureAgent": 1.0,
+            "CryptoNewsSentimentAgent": 1.1,
         }
 
     def evaluate_consensus(
@@ -368,6 +375,8 @@ class CryptoConsensusEngine:
 
     def _get_regime_relevance(self, strategy_name: str, regime: str) -> float:
         """Returns regime relevance multiplier (0.0 to 1.0)."""
+        if strategy_name == "CryptoNewsSentimentAgent":
+            return 1.0  # News sentiment is equally relevant across all market regimes
         reg_upper = regime.upper()
         if reg_upper in ("STRONG_UPTREND", "UPTREND"):
             return 1.0 if strategy_name in ("CryptoTrendAgent", "CryptoMomentumAgent", "CryptoStructureAgent") else 0.0

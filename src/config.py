@@ -25,21 +25,25 @@ def _get_api_secret() -> str:
     )
 
 class AppConfig(BaseModel):
-    # Deriv API Configuration
-    deriv_app_id: str = Field(default_factory=lambda: os.getenv("DERIV_APP_ID", "33R2Z6MTElnIWrId8aH3m"))
-    deriv_api_token: str = Field(default_factory=_get_api_token)
-    deriv_ws_url: str = Field(default_factory=lambda: os.getenv("DERIV_WS_URL", "wss://ws.derivws.com/websockets/v3"))
-    deriv_api_base: str = Field(default_factory=lambda: os.getenv("DERIV_API_BASE", "https://api.derivws.com"))
-
-    # Legacy/Optional Binance Fields
+    # Binance API Configuration (Primary)
     binance_api_key: str = Field(default_factory=lambda: os.getenv("BINANCE_API_KEY", ""))
     binance_api_secret: str = Field(default_factory=_get_api_secret)
     binance_rest_url: str = Field(default_factory=lambda: os.getenv("BINANCE_REST_URL", "https://api.binance.com"))
     binance_ws_url: str = Field(default_factory=lambda: os.getenv("BINANCE_WS_URL", "wss://stream.binance.com:9443"))
 
+    # Optional/Fallback Deriv Fields
+    deriv_app_id: str = Field(default_factory=lambda: os.getenv("DERIV_APP_ID", "1089"))
+    deriv_api_token: str = Field(default_factory=_get_api_token)
+    deriv_ws_url: str = Field(default_factory=lambda: os.getenv("DERIV_WS_URL", "wss://ws.derivws.com/websockets/v3"))
+    deriv_api_base: str = Field(default_factory=lambda: os.getenv("DERIV_API_BASE", "https://api.derivws.com"))
+
     # Global Settings
-    quote_asset: str = Field(default_factory=lambda: os.getenv("QUOTE_ASSET", "USD"))
-    max_markets_to_watch: int = Field(default_factory=lambda: int(os.getenv("MAX_MARKETS_TO_WATCH", "15")))
+    quote_asset: str = Field(default_factory=lambda: os.getenv("QUOTE_ASSET", "USDT"))
+    default_symbols: List[str] = [
+        "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
+        "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT", "NEARUSDT"
+    ]
+    max_markets_to_watch: int = Field(default_factory=lambda: int(os.getenv("MAX_MARKETS_TO_WATCH", "10")))
     history_lookback_candles: int = Field(default_factory=lambda: int(os.getenv("HISTORY_LOOKBACK_CANDLES", "200")))
 
     # Safety Locks
@@ -84,22 +88,38 @@ class AppConfig(BaseModel):
     }
 
     # Quarantined symbols (NO_DATA / invalid historical response on API)
-    quarantined_symbols: List[str] = ["cryDOTUSD", "cryUNIUSD"]
+    quarantined_symbols: List[str] = []
 
     def verify_safety_lock(self):
-        """Enforces safety lock assertion for Stage 3 development."""
-        if self.live_trading or not self.dry_run:
-            error_msg = (
+        """
+        Safety lock check.
+        - In dry_run / paper mode: verifies LIVE_TRADING=false.
+        - In live mode: logs a prominent warning but does NOT crash.
+          Use is_live_mode to branch live vs paper execution paths.
+        """
+        if self.live_trading and not self.dry_run:
+            # Live mode explicitly enabled — warn loudly but allow startup
+            logger.warning(
                 "\n==================================================\n"
-                "CRYPTO BOT SAFETY LOCK\n"
-                "Stage: Feature Engine & Market Regime Intelligence\n"
-                "LIVE TRADING IS DISABLED\n"
-                "\n"
-                "Configuration requires DRY_RUN=true and LIVE_TRADING=false.\n"
+                "⚠️  LIVE TRADING MODE ACTIVE\n"
+                "DRY_RUN=false | LIVE_TRADING=true\n"
+                "Real orders will be submitted to Binance.\n"
+                "Ensure API key has Spot/Futures trading permission.\n"
                 "==================================================\n"
             )
-            logger.critical(error_msg)
-            raise SystemExit(error_msg)
+        elif self.live_trading and self.dry_run:
+            logger.warning(
+                "[CONFIG] Conflicting flags: LIVE_TRADING=true but DRY_RUN=true. "
+                "DRY_RUN takes precedence — no real orders will be placed."
+            )
+        else:
+            # Pure paper / dry-run mode — safe state
+            logger.info("[CONFIG] Safety lock verified: DRY_RUN=true, LIVE_TRADING=false (paper mode).")
+
+    @property
+    def is_live_mode(self) -> bool:
+        """Returns True only when both LIVE_TRADING=true and DRY_RUN=false."""
+        return self.live_trading and not self.dry_run
 
     def get_config_fingerprint(self) -> Dict[str, Any]:
         """Calculates deterministic SHA-256 fingerprint hash of non-sensitive config parameters."""

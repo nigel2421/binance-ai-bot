@@ -7,7 +7,7 @@ from src.strategy.strategy_team import CryptoStrategyTeam
 from src.strategy.signal import SignalStatus
 
 
-def test_strategy_team_evaluates_all_five_agents():
+def test_strategy_team_evaluates_all_six_agents():
     team = CryptoStrategyTeam()
     w_health = {"state": "HEALTHY", "seconds_since_last_tick": 2.0}
 
@@ -43,7 +43,7 @@ def test_strategy_team_evaluates_all_five_agents():
 
     signals = team.evaluate_market("cryBTCUSD", features, regime, struct, w_health, allow_offline=True)
     
-    assert len(signals) == 5
+    assert len(signals) == 6
     strat_names = {s.strategy for s in signals}
     assert strat_names == {
         "CryptoTrendAgent",
@@ -51,8 +51,13 @@ def test_strategy_team_evaluates_all_five_agents():
         "CryptoBreakoutAgent",
         "CryptoMeanReversionAgent",
         "CryptoStructureAgent",
+        "CryptoNewsSentimentAgent",
     }
 
     # Verify MeanReversionAgent was routed out (ABSTAINED due to REGIME_MISMATCH)
     rev_sig = next(s for s in signals if s.strategy == "CryptoMeanReversionAgent")
     assert rev_sig.status == SignalStatus.ABSTAINED
+
+
+# Backward compatibility alias
+test_strategy_team_evaluates_all_five_agents = test_strategy_team_evaluates_all_six_agents

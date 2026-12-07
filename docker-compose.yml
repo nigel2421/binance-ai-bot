@@ -1,0 +1,214 @@
+services:
+  # -------------------------------------------------------------
+  # 1. DATABASE: PostgreSQL 16 with TimescaleDB
+  # -------------------------------------------------------------
+  postgres:
+    image: timescale/timescaledb:latest-pg16
+    container_name: trade-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-trading_db}
+      POSTGRES_USER: ${POSTGRES_USER:-quant_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-quant_super_secret_2026}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d
+    ports:
+      - "127.0.0.1:5432:5432"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 1750M
+        reservations:
+          memory: 1024M
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-quant_admin} -d ${POSTGRES_DB:-trading_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - trade-network
+
+  # -------------------------------------------------------------
+  # 2. IN-MEMORY CACHE & EVENT BUS: Redis 7
+  # -------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: trade-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "384mb", "--maxmemory-policy", "volatile-lru"]
+    volumes:
+      - redisdata:/data
+    ports:
+      - "127.0.0.1:6379:6379"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - trade-network
+
+  # -------------------------------------------------------------
+  # 3. TRADING CORE ENGINE (Scanner + Multi-Strategy Engine)
+  # -------------------------------------------------------------
+  trading-core:
+    build:
+      context: .
+      dockerfile: docker/app.Dockerfile
+    container_name: trade-core
+    init: true
+    restart: unless-stopped
+    command: ["python", "-m", "src.agents.trading_core_runner"]
+    env_file: .env
+    environment:
+      REDIS_URL: redis://trade-redis:6379/0
+      DATABASE_URL: postgresql+asyncpg://quant_admin:quant_super_secret_2026@trade-postgres:5432/trading_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "1.50"
+          memory: 2250M
+        reservations:
+          memory: 1250M
+    volumes:
+      - ./logs:/app/logs
+      - ./config:/app/config
+      - ./src:/app/src
+      - ../shared:/app/shared:ro
+      - ../shared_signals:/app/shared_signals
+    networks:
+      - trade-network
+
+  # -------------------------------------------------------------
+  # 4. EXECUTION & RISK ENGINE (Risk Manager + Order Router)
+  # -------------------------------------------------------------
+  execution-risk:
+    build:
+      context: .
+      dockerfile: docker/app.Dockerfile
+    container_name: trade-execution-risk
+    init: true
+    restart: unless-stopped
+    command: ["python", "-m", "src.agents.execution_risk_runner"]
+    env_file: .env
+    environment:
+      REDIS_URL: redis://trade-redis:6379/0
+      DATABASE_URL: postgresql+asyncpg://quant_admin:quant_super_secret_2026@trade-postgres:5432/trading_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 1250M
+        reservations:
+          memory: 768M
+    volumes:
+      - ./logs:/app/logs
+      - ./config:/app/config
+      - ./src:/app/src
+      - ../shared:/app/shared:ro
+      - ../shared_signals:/app/shared_signals
+    networks:
+      - trade-network
+
+  # -------------------------------------------------------------
+  # 5. ANALYTICS & LEARNING (Scoring, Telegram alerts)
+  # -------------------------------------------------------------
+  analytics-learning:
+    build:
+      context: .
+      dockerfile: docker/app.Dockerfile
+    container_name: trade-analytics
+    init: true
+    restart: unless-stopped
+    command: ["python", "-m", "src.agents.analytics_runner"]
+    env_file: .env
+    environment:
+      REDIS_URL: redis://trade-redis:6379/0
+      DATABASE_URL: postgresql+asyncpg://quant_admin:quant_super_secret_2026@trade-postgres:5432/trading_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 1000M
+        reservations:
+          memory: 512M
+    volumes:
+      - ./logs:/app/logs
+      - ./config:/app/config
+      - ./src:/app/src
+      - ../shared:/app/shared:ro
+      - ../shared_signals:/app/shared_signals
+    networks:
+      - trade-network
+
+  # -------------------------------------------------------------
+  # 6. WEB GATEWAY (FastAPI REST & WebSocket Gateway)
+  # -------------------------------------------------------------
+  web-gateway:
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+    container_name: trade-gateway
+    init: true
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      REDIS_URL: redis://trade-redis:6379/0
+      DATABASE_URL: postgresql+asyncpg://quant_admin:quant_super_secret_2026@trade-postgres:5432/trading_db
+      RUN_EMBEDDED_BOT: "false"
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 1000M
+        reservations:
+          memory: 512M
+    volumes:
+      - ./logs:/app/logs
+      - ./config:/app/config
+      - ./src:/app/src
+      - ./main.py:/app/main.py
+      - ../shared:/app/shared:ro
+      - ../shared_signals:/app/shared_signals
+    networks:
+      - trade-network
+
+volumes:
+  pgdata:
+    driver: local
+  redisdata:
+    driver: local
+
+networks:
+  trade-network:
+    driver: bridge

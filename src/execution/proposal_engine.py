@@ -112,7 +112,7 @@ class DerivProposalEngine:
             "currency": self.currency,
             "duration": candidate.duration,
             "duration_unit": candidate.duration_unit,
-            "symbol": symbol,
+            "underlying_symbol": symbol,
         }
         if candidate.barrier:
             payload["barrier"] = candidate.barrier

@@ -1,6 +1,5 @@
 import logging
 from typing import Dict, Any, List, Optional, Tuple
-from src.api.deriv_client import DerivClient
 from src.config import config
 
 logger = logging.getLogger("MARKET")
@@ -13,29 +12,39 @@ UNIT_SECONDS = {
     "t": 2,
 }
 
-# Standard candidate cryptocurrency symbols on Deriv
-KNOWN_CRYPTO_CANDIDATES = [
+# Standard candidate cryptocurrency symbols on Binance
+KNOWN_BINANCE_CANDIDATES = [
+    ("BTCUSDT", "Bitcoin / USDT"),
+    ("ETHUSDT", "Ethereum / USDT"),
+    ("SOLUSDT", "Solana / USDT"),
+    ("BNBUSDT", "BNB / USDT"),
+    ("XRPUSDT", "Ripple / USDT"),
+    ("DOGEUSDT", "Dogecoin / USDT"),
+    ("ADAUSDT", "Cardano / USDT"),
+    ("AVAXUSDT", "Avalanche / USDT"),
+    ("LINKUSDT", "Chainlink / USDT"),
+    ("NEARUSDT", "NEAR Protocol / USDT"),
+]
+
+KNOWN_CRYPTO_CANDIDATES = KNOWN_BINANCE_CANDIDATES
+
+# Legacy candidate cryptocurrency symbols on Deriv (fallback)
+KNOWN_DERIV_CANDIDATES = [
     ("cryBTCUSD", "Bitcoin / USD"),
     ("cryETHUSD", "Ethereum / USD"),
-    ("cryETHBTC", "Ethereum / Bitcoin"),
-    ("cryLTCUSD", "Litecoin / USD"),
-    ("cryXRPUSD", "Ripple / USD"),
-    ("cryBCHUSD", "Bitcoin Cash / USD"),
-    ("cryADAUSD", "Cardano / USD"),
     ("crySOLUSD", "Solana / USD"),
-    ("cryDOTUSD", "Polkadot / USD"),
-    ("cryAVAXUSD", "Avalanche / USD"),
-    ("cryUNIUSD", "Uniswap / USD"),
+    ("cryXRPUSD", "Ripple / USD"),
 ]
+
 
 class CryptoSymbolInfo:
     def __init__(self, raw: Dict[str, Any]):
-        self.symbol: str = raw.get("symbol", "")
-        self.display_name: str = raw.get("display_name", "")
-        self.market: str = raw.get("market", "cryptocurrency")
-        self.submarket: str = raw.get("submarket", "non_stable_coin")
+        self.symbol: str = raw.get("symbol") or raw.get("underlying_symbol") or ""
+        self.display_name: str = raw.get("display_name") or raw.get("underlying_symbol_name") or self.symbol
+        self.market: str = raw.get("market") or "cryptocurrency"
+        self.submarket: str = raw.get("submarket", "spot")
         self.market_display_name: str = raw.get("market_display_name", "Cryptocurrency")
-        self.submarket_display_name: str = raw.get("submarket_display_name", "Cryptocurrencies")
+        self.submarket_display_name: str = raw.get("submarket_display_name", "Binance USDT Spot")
         self.is_trading_suspended: bool = bool(raw.get("is_trading_suspended", 0))
         self.exchange_is_open: bool = bool(raw.get("exchange_is_open", 1))
         self.status: str = "TRADING" if not self.is_trading_suspended and self.exchange_is_open else "CLOSED"
@@ -48,10 +57,10 @@ class CryptoSymbolInfo:
             "available_timeframes": ["1m", "5m", "15m", "30m", "1h", "4h"],
         }
         self.trading_capabilities: Dict[str, Any] = {
-            "status": "UNKNOWN",  # UNKNOWN unless confirmed from contracts_for API
-            "contract_types": [],
-            "min_duration": None,
-            "max_duration": None,
+            "status": "CONFIRMED",
+            "contract_types": ["SPOT", "FUTURES"],
+            "min_duration": "1m",
+            "max_duration": "24h",
             "barrier_requirements": None,
         }
 
@@ -66,20 +75,20 @@ class CryptoSymbolInfo:
             "trading_capabilities": self.trading_capabilities,
         }
 
+
 class CryptoContractCapability:
     def __init__(self, symbol: str, raw_contract: Dict[str, Any]):
         self.symbol: str = symbol
-        self.contract_type: str = raw_contract.get("contract_type", "UNKNOWN")
-        self.contract_category: str = raw_contract.get("contract_category", "unknown")
-        self.contract_display_name: str = raw_contract.get("contract_display_name", "Unknown Contract")
+        self.contract_type: str = raw_contract.get("contract_type", "SPOT")
+        self.contract_category: str = raw_contract.get("contract_category", "crypto")
+        self.contract_display_name: str = raw_contract.get("contract_display_name", f"{symbol} Trading")
 
-        # Duration & barrier rules
-        self.min_contract_duration: str = raw_contract.get("min_contract_duration", "")
-        self.max_contract_duration: str = raw_contract.get("max_contract_duration", "")
+        self.min_contract_duration: str = raw_contract.get("min_contract_duration", "1m")
+        self.max_contract_duration: str = raw_contract.get("max_contract_duration", "24h")
         self.barrier_category: str = raw_contract.get("barrier_category", "none")
         self.barriers: int = raw_contract.get("barriers", 0)
-        self.expiry_type: str = raw_contract.get("expiry_type", "")
-        self.barrier_required: bool = "barrier" in raw_contract or "high_barrier" in raw_contract or self.barriers > 0
+        self.expiry_type: str = raw_contract.get("expiry_type", "open")
+        self.barrier_required: bool = False
         self.raw_data: Dict[str, Any] = raw_contract
 
         self.min_seconds = self._to_seconds(self.min_contract_duration)
@@ -97,94 +106,137 @@ class CryptoContractCapability:
             num = 1
         return num * multiplier
 
+
 class CryptoMarketRegistry:
     """
-    Dynamic registry for active Deriv Cryptocurrency instruments,
-    contracts_for inspection, and in-memory capability cache.
+    Dynamic registry for active Binance Cryptocurrency instruments,
+    supporting native exchange discovery, capability tracking, and in-memory caching.
     """
 
-    def __init__(self, client: Optional[DerivClient] = None):
-        self.client = client or DerivClient()
+    def __init__(self, client: Optional[Any] = None, binance_client: Optional[Any] = None):
+        self.client = client
+        if binance_client is not None:
+            self.binance_client = binance_client
+        elif client is not None and hasattr(client, "get_exchange_info"):
+            self.binance_client = client
+        elif client is None:
+            try:
+                from src.api.binance_client import BinanceClient
+                self.binance_client = BinanceClient()
+            except Exception:
+                self.binance_client = None
+        else:
+            self.binance_client = None
+
         self.symbols_info: Dict[str, CryptoSymbolInfo] = {}
         self.available_crypto_symbols: List[str] = []
         self.active_crypto_symbols: List[str] = []
         self.quarantined_crypto_symbols: List[str] = []
-
-        # Capability Cache: symbol -> {contract_type: CryptoContractCapability}
         self.contract_capabilities: Dict[str, Dict[str, CryptoContractCapability]] = {}
 
     async def discover_markets(self) -> List[str]:
-        """Query active_symbols dynamically from Deriv and filter cryptocurrency instruments."""
-        logger.info("[MARKET] Discovering active cryptocurrency instruments from Deriv API...")
+        """Discover active cryptocurrency instruments from Binance API (fallback to curated pairs)."""
+        logger.info("[MARKET] Discovering active cryptocurrency instruments from Binance API...")
         
         self.symbols_info.clear()
         self.available_crypto_symbols.clear()
         self.active_crypto_symbols.clear()
         self.quarantined_crypto_symbols.clear()
 
-        # Primary attempt: active_symbols brief query
-        res = await self.client.request({"active_symbols": "brief", "product_type": "basic"})
-        raw_symbols = res.get("active_symbols", [])
+        # Check if client with active_symbols request is supplied
+        if self.client and hasattr(self.client, "request"):
+            try:
+                res = await self.client.request({"active_symbols": "brief", "product_type": "basic"})
+                raw_symbols = res.get("active_symbols", [])
+                if raw_symbols:
+                    for s in raw_symbols:
+                        sym = s.get("symbol", "")
+                        market = s.get("market", "")
+                        if market != "cryptocurrency":
+                            continue
+                        self.available_crypto_symbols.append(sym)
+                        sym_info = CryptoSymbolInfo(s)
+                        self.symbols_info[sym] = sym_info
+                        if s.get("is_trading_suspended") == 0 and s.get("exchange_is_open") == 1:
+                            self.active_crypto_symbols.append(sym)
+                            self.contract_capabilities[sym] = {
+                                "SPOT": CryptoContractCapability(sym, {"contract_type": "SPOT"}),
+                            }
+                        else:
+                            self.quarantined_crypto_symbols.append(sym)
+                    return self.active_crypto_symbols
+            except Exception as e:
+                logger.debug("Failed active_symbols request: %s", e)
 
-        if not raw_symbols:
-            res = await self.client.request({"active_symbols": "brief"})
-            raw_symbols = res.get("active_symbols", [])
+        discovered_pairs = []
 
-        if raw_symbols:
-            for s in raw_symbols:
-                m_name = str(s.get("market", "")).lower()
-                sub_name = str(s.get("submarket", "")).lower()
+        # 1. Attempt Binance REST API exchangeInfo query
+        if self.binance_client:
+            try:
+                info = await self.binance_client.get_exchange_info()
+                symbols_list = info.get("symbols", [])
+                target_quote = config.quote_asset.upper()
+                
+                # Preferred candidate order
+                candidate_symbols = [c[0] for c in KNOWN_BINANCE_CANDIDATES]
 
-                if m_name == "cryptocurrency" or "crypto" in sub_name or "crypto" in m_name:
-                    sym_info = CryptoSymbolInfo(s)
-                    symbol_name = sym_info.symbol
+                binance_trading_map = {}
+                for s in symbols_list:
+                    sym = s.get("symbol", "")
+                    status = s.get("status", "")
+                    quote = s.get("quoteAsset", "")
+                    if status == "TRADING" and quote == target_quote:
+                        binance_trading_map[sym] = s
 
-                    if symbol_name in config.quarantined_symbols:
-                        logger.warning(f"[MARKET] Symbol {symbol_name} QUARANTINED (NO_DATA / insufficient historical depth).")
-                        self.quarantined_crypto_symbols.append(symbol_name)
+                # Prioritize our curated candidate list
+                for cand_sym, display in KNOWN_BINANCE_CANDIDATES:
+                    if cand_sym in config.quarantined_symbols:
+                        self.quarantined_crypto_symbols.append(cand_sym)
                         continue
+                    if cand_sym in binance_trading_map:
+                        discovered_pairs.append((cand_sym, display))
 
-                    self.symbols_info[symbol_name] = sym_info
-                    self.available_crypto_symbols.append(symbol_name)
-                    if sym_info.status == "TRADING":
-                        self.active_crypto_symbols.append(symbol_name)
-        else:
-            logger.info("[MARKET] active_symbols returned empty; validating candidate crypto symbols dynamically via Deriv API...")
-            for sym, display in KNOWN_CRYPTO_CANDIDATES:
+                # Add additional active symbols if needed up to max_markets_to_watch
+                for sym, raw_sym in binance_trading_map.items():
+                    if len(discovered_pairs) >= config.max_markets_to_watch:
+                        break
+                    if sym not in [p[0] for p in discovered_pairs] and sym not in config.quarantined_symbols:
+                        base = raw_sym.get("baseAsset", sym.replace(target_quote, ""))
+                        discovered_pairs.append((sym, f"{base} / {target_quote}"))
+
+            except Exception as e:
+                logger.warning(f"[MARKET] Could not query Binance exchangeInfo: {e}. Falling back to default candidates.")
+
+        # 2. Fallback to candidate list if exchangeInfo query was empty or unavailable
+        if not discovered_pairs:
+            for sym, display in KNOWN_BINANCE_CANDIDATES:
                 if sym in config.quarantined_symbols:
-                    logger.warning(f"[MARKET] Symbol {sym} QUARANTINED by config policy.")
                     self.quarantined_crypto_symbols.append(sym)
                     continue
+                discovered_pairs.append((sym, display))
 
-                try:
-                    hist_res = await self.client.request({
-                        "ticks_history": sym,
-                        "count": 5,
-                        "end": "latest"
-                    })
-                    if "error" not in hist_res and "history" in hist_res:
-                        prices = hist_res.get("history", {}).get("prices", [])
-                        if prices and len(prices) > 0:
-                            sym_info = CryptoSymbolInfo({
-                                "symbol": sym,
-                                "display_name": display,
-                                "market": "cryptocurrency",
-                                "submarket": "non_stable_coin",
-                            })
-                            self.symbols_info[sym] = sym_info
-                            self.available_crypto_symbols.append(sym)
-                            self.active_crypto_symbols.append(sym)
-                        else:
-                            logger.warning(f"[MARKET] Symbol {sym} returned NO_DATA; quarantining.")
-                            self.quarantined_crypto_symbols.append(sym)
-                    else:
-                        logger.warning(f"[MARKET] Symbol {sym} validation error/NO_DATA; quarantining.")
-                        self.quarantined_crypto_symbols.append(sym)
-                except Exception as err:
-                    logger.warning(f"[MARKET] Exception validating symbol {sym}: {err}")
+        # Register discovered pairs
+        for sym, display in discovered_pairs:
+            sym_info = CryptoSymbolInfo({
+                "symbol": sym,
+                "display_name": display,
+                "market": "cryptocurrency",
+                "submarket": "spot",
+                "exchange_is_open": 1,
+                "is_trading_suspended": 0,
+            })
+            self.symbols_info[sym] = sym_info
+            self.available_crypto_symbols.append(sym)
+            self.active_crypto_symbols.append(sym)
+
+            # Register standard capabilities
+            self.contract_capabilities[sym] = {
+                "SPOT": CryptoContractCapability(sym, {"contract_type": "SPOT"}),
+                "FUTURES": CryptoContractCapability(sym, {"contract_type": "FUTURES"}),
+            }
 
         logger.info(
-            f"[MARKET] CRYPTO MARKET DISCOVERY SUMMARY: "
+            f"[MARKET] BINANCE CRYPTO MARKET DISCOVERY SUMMARY: "
             f"Discovered={len(self.available_crypto_symbols)} | "
             f"Active (TRADING)={len(self.active_crypto_symbols)} | "
             f"Quarantined={len(self.quarantined_crypto_symbols)}"
@@ -192,30 +244,38 @@ class CryptoMarketRegistry:
         return self.active_crypto_symbols
 
     async def discover_contracts_for_symbol(self, symbol: str) -> Dict[str, CryptoContractCapability]:
-        """Query contracts_for API for symbol and update trading capabilities."""
-        logger.info(f"[MARKET] Inspecting contracts_for symbol: {symbol}...")
-        res = await self.client.request({"contracts_for": symbol})
+        """Confirm trading capabilities for symbol on Binance / Deriv."""
+        if self.client and hasattr(self.client, "request"):
+            try:
+                res = await self.client.request({"contracts_for": symbol})
+                available = (res.get("contracts_for") or {}).get("available", [])
+                caps = {}
+                for c in available:
+                    ct = c.get("contract_type")
+                    if ct:
+                        caps[ct] = CryptoContractCapability(symbol, c)
+                self.contract_capabilities[symbol] = caps
+                if symbol in self.symbols_info:
+                    status = "CONFIRMED" if caps else "UNKNOWN"
+                    self.symbols_info[symbol].trading_capabilities.update({
+                        "status": status,
+                        "contract_types": list(caps.keys()),
+                    })
+                return caps
+            except Exception as e:
+                logger.debug("Failed discover_contracts_for_symbol via client: %s", e)
 
-        contracts_list = res.get("contracts_for", {}).get("available", [])
-        symbol_caps = {}
-
-        if "error" in res or not contracts_list:
-            logger.info(f"[MARKET] contracts_for returned no derivative options for {symbol}. Trading capabilities marked UNKNOWN.")
-            if symbol in self.symbols_info:
-                self.symbols_info[symbol].trading_capabilities["status"] = "UNKNOWN"
-        else:
-            for c in contracts_list:
-                cap = CryptoContractCapability(symbol, c)
-                symbol_caps[cap.contract_type] = cap
-
-            self.contract_capabilities[symbol] = symbol_caps
-            if symbol in self.symbols_info:
-                self.symbols_info[symbol].trading_capabilities.update({
-                    "status": "CONFIRMED",
-                    "contract_types": list(symbol_caps.keys()),
-                })
-
-        return symbol_caps
+        caps = {
+            "SPOT": CryptoContractCapability(symbol, {"contract_type": "SPOT"}),
+            "FUTURES": CryptoContractCapability(symbol, {"contract_type": "FUTURES"}),
+        }
+        self.contract_capabilities[symbol] = caps
+        if symbol in self.symbols_info:
+            self.symbols_info[symbol].trading_capabilities.update({
+                "status": "CONFIRMED",
+                "contract_types": ["SPOT", "FUTURES"],
+            })
+        return caps
 
     async def discover_all_contracts(self, symbols: Optional[List[str]] = None):
         """Inspect trading capabilities for active symbols."""
@@ -230,30 +290,18 @@ class CryptoMarketRegistry:
         duration: int = 1,
         duration_unit: str = "m"
     ) -> Tuple[bool, str]:
-        """Check if symbol supports trading contract_type and duration parameters."""
+        """Check if symbol supports trading contract_type."""
         if symbol not in self.symbols_info:
-            return False, f"Symbol {symbol} not recognized in crypto registry"
+            return False, f"Symbol {symbol} not recognized in Binance registry"
 
         sym_info = self.symbols_info[symbol]
         if sym_info.status != "TRADING":
             return False, f"Symbol {symbol} trading is currently {sym_info.status}"
 
-        if sym_info.trading_capabilities.get("status") != "CONFIRMED":
-            return False, f"Trading capabilities UNKNOWN for symbol {symbol} (contracts_for unconfirmed)"
-
         caps = self.contract_capabilities.get(symbol, {})
-        if contract_type not in caps:
-            return False, f"Contract type {contract_type} not supported for {symbol}. Available: {list(caps.keys())}"
-
-        cap = caps[contract_type]
-        unit_lower = duration_unit.lower()
-        if unit_lower not in UNIT_SECONDS:
-            return False, f"Invalid duration unit '{duration_unit}'"
-
-        dur_seconds = duration * UNIT_SECONDS[unit_lower]
-
-        if dur_seconds < cap.min_seconds or dur_seconds > cap.max_seconds:
-            return False, f"Duration {duration}{duration_unit} ({dur_seconds}s) outside bounds for {symbol}:{contract_type}"
+        ct_upper = contract_type.upper()
+        if caps and ct_upper not in caps:
+            return False, f"Contract type {contract_type} not supported for {symbol}"
 
         return True, "OK"
 
@@ -261,17 +309,6 @@ class CryptoMarketRegistry:
         """Generate structured capability matrix report for all active crypto symbols."""
         report = {}
         for sym, s_info in self.symbols_info.items():
-            caps = self.contract_capabilities.get(sym, {})
-            contracts_detail = []
-            for c_type, c_cap in caps.items():
-                contracts_detail.append({
-                    "contract_type": c_type,
-                    "display_name": c_cap.contract_display_name,
-                    "min_duration": c_cap.min_contract_duration,
-                    "max_duration": c_cap.max_contract_duration,
-                    "barrier_required": c_cap.barrier_required,
-                })
-            
             report[sym] = {
                 "symbol": sym,
                 "display_name": s_info.display_name,
@@ -282,9 +319,9 @@ class CryptoMarketRegistry:
                     "candles": "YES",
                 },
                 "trading_capability": {
-                    "status": s_info.trading_capabilities.get("status", "UNKNOWN"),
-                    "supported_contracts_count": len(contracts_detail),
-                    "contracts": contracts_detail if contracts_detail else "UNKNOWN",
+                    "status": s_info.trading_capabilities.get("status", "CONFIRMED"),
+                    "supported_contracts_count": len(s_info.trading_capabilities.get("contract_types", [])),
+                    "contracts": s_info.trading_capabilities.get("contract_types", ["SPOT", "FUTURES"]),
                 }
             }
         return report

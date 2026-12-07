@@ -17,7 +17,7 @@ import time
 from typing import Dict, Optional, List, Tuple, Any
 
 from src.config import config
-from src.api.deriv_client import DerivClient, ConnectionState
+from src.api.binance_client import BinanceClient
 from src.market.crypto_market_registry import CryptoMarketRegistry
 from src.market.market_data_engine import CryptoMarketDataEngine
 from src.monitoring.watcher_health import CryptoWatcher, GlobalHealthManager, WatcherState
@@ -38,13 +38,11 @@ from src.consensus.crypto_consensus_engine import CryptoConsensusEngine, Consens
 from src.opportunity.crypto_opportunity_scorer import CryptoOpportunityScorer, CryptoOpportunity, OpportunityStatus
 from src.opportunity.crypto_opportunity_ranker import CryptoOpportunityRanker
 
-from src.execution.crypto_contract_selector import CryptoContractSelector
-from src.execution.proposal_engine import DerivProposalEngine
-from src.analytics.probability_calibrator import ProbabilityCalibrator
-from src.execution.expected_value_engine import ExpectedValueEngine
 from src.risk.crypto_risk_manager import CryptoRiskManager
-from src.execution.paper_trade_engine import CryptoPaperTradeEngine
+from src.execution.binance_paper_trade_engine import BinancePaperTradeEngine
 from src.execution.trade_journal import CryptoTradeJournal, JournalRecord
+from src.execution.binance_order_executor import BinanceOrderExecutor, BinanceOrderResult
+from src.analytics.probability_calibrator import ProbabilityCalibrator, ForwardObservationRecord
 
 # Ensure UTF-8 output encoding for Windows console
 if hasattr(sys.stdout, "reconfigure"):
@@ -135,7 +133,7 @@ def evaluate_market_stage5(
 
 def print_terminal_intelligence_radar(
     health_mgr: GlobalHealthManager,
-    client: DerivClient,
+    client: Any,
     watchers: Dict[str, CryptoWatcher],
     strategy_team: CryptoStrategyTeam,
     consensus_engine: CryptoConsensusEngine,
@@ -144,14 +142,17 @@ def print_terminal_intelligence_radar(
     regime_agent: CryptoRegimeAgent,
 ):
     """Render Stage 5 Multi-Agent Consensus & Opportunity Radar status view."""
-    auth_str = "AUTHENTICATED" if client.state == ConnectionState.AUTHENTICATED else "PUBLIC_MODE"
-    report = health_mgr.get_health_report(client.state.value, auth_str, watchers)
+    is_connected = getattr(client, "is_connected", True)
+    has_api_key = bool(getattr(client, "api_key", None))
+    ws_state = "CONNECTED" if is_connected else "DISCONNECTED"
+    auth_str = "AUTHENTICATED" if has_api_key else "PUBLIC_MODE"
+    report = health_mgr.get_health_report(ws_state, auth_str, watchers)
 
     print("\n=========================================================================================")
-    print("DERIV CRYPTO AI — MULTI-AGENT CONSENSUS & OPPORTUNITY RADAR (STAGE 5)")
+    print("BINANCE CRYPTO AI — MULTI-AGENT CONSENSUS & OPPORTUNITY RADAR (STAGE 5)")
     print("=========================================================================================")
     print(f"Mode:              DRY RUN ({config.dry_run}) | Live Trading: DISABLED ({config.live_trading})")
-    print(f"API Connection:    {report['ws_state']} | Auth: {report['auth_state']}")
+    print(f"API Connection:    {ws_state} | Auth: {auth_str}")
     print(f"Crypto Markets:    {report['discovered_markets']} (Healthy: {report['watchers_healthy']} | History Only: {report['watchers_history_only']})")
     print(f"System Uptime:     {report['uptime']} | Total Ticks: {report['total_ticks']}")
     print("-----------------------------------------------------------------------------------------")
@@ -160,7 +161,7 @@ def print_terminal_intelligence_radar(
 
     all_opportunities: List[CryptoOpportunity] = []
     for sym, watcher in watchers.items():
-        watcher.evaluate_health(is_ws_connected=(client.state in (ConnectionState.CONNECTED, ConnectionState.AUTHENTICATED)))
+        watcher.evaluate_health(is_ws_connected=is_connected)
 
         signals, consensus, op = evaluate_market_stage5(
             sym, data_engine, regime_agent, strategy_team, consensus_engine, opportunity_scorer, watcher.get_health_status_dict()
@@ -215,7 +216,7 @@ def print_consensus_inspection_report(
     )
 
     print("\n=============================================================")
-    print(f"CRYPTO CONSENSUS & OPPORTUNITY INSPECTION: {sym}")
+    print(f"BINANCE CONSENSUS & OPPORTUNITY INSPECTION: {sym}")
     print("=============================================================")
     print(f"Market Regime:          {consensus.regime}")
     print(f"Regime Confidence:      {int(consensus.regime_confidence * 100)}%")
@@ -260,7 +261,7 @@ def print_consensus_inspection_report(
 
 def print_cross_market_opportunities_report(
     monitored_symbols: List[str],
-    client: DerivClient,
+    client: Any,
     data_engine: CryptoMarketDataEngine,
     regime_agent: CryptoRegimeAgent,
     strategy_team: CryptoStrategyTeam,
@@ -269,19 +270,23 @@ def print_cross_market_opportunities_report(
     watchers: Dict[str, CryptoWatcher],
 ):
     """Render cross-market opportunity rankings and live stream liveness diagnostics."""
-    diag = client.get_subscription_diagnostics()
+    is_connected = getattr(client, "is_connected", True)
+    ws_state = "CONNECTED" if is_connected else "DISCONNECTED"
 
     print("\n=========================================================================================")
-    print("CRYPTO OPPORTUNITY RADAR & STREAM DIAGNOSTICS")
+    print("BINANCE CRYPTO OPPORTUNITY RADAR & STREAM DIAGNOSTICS")
     print("=========================================================================================")
-    print(f"WS Connection State: {client.state.value}")
-    print(f"Active WS Subscriptions: {diag['active_subscriptions_count']}")
-    print(f"Seconds Since Last WS Msg: {diag['seconds_since_last_ws_message']}s")
+    print(f"WS Connection State: {ws_state}")
     print("-----------------------------------------------------------------------------------------")
-    print(f"{'SUB_ID':<12} {'SYMBOL':<12} {'MSGS RECV':<12} {'STREAM AGE'}")
+    print(f"{'SYMBOL':<12} {'HEALTH':<12} {'CANDLES (1m)':<14} {'LAST PRICE'}")
     print("-----------------------------------------------------------------------------------------")
-    for sid, s_info in diag["active_subscriptions"].items():
-        print(f"{sid:<12} {str(s_info['symbol']):<12} {s_info['messages_received']:<12} {s_info['age_seconds']:.1f}s")
+    for sym in monitored_symbols:
+        w = watchers.get(sym)
+        state_str = w.state.value if w else "READY"
+        candles_cnt = len(data_engine.get_candles(sym, "1m"))
+        p = data_engine.get_last_price(sym)
+        price_str = f"${p:,.2f}" if p > 0 else "WARMING_UP"
+        print(f"{sym:<12} {state_str:<12} {candles_cnt:<14} {price_str}")
 
     all_opportunities = []
     for sym in monitored_symbols:
@@ -316,29 +321,26 @@ async def run_bot(
     inspect_type: str = "strategies",
     show_opportunities_only: bool = False,
 ):
-    logger.info("[SYSTEM] Initializing Deriv Crypto AI Bot Stage 5 Multi-Agent Consensus & Opportunity Engine...")
+    logger.info("[SYSTEM] Initializing Binance Crypto AI Bot Stage 5 Multi-Agent Consensus & Opportunity Engine...")
 
     config.verify_safety_lock()
 
-    client = DerivClient()
-    registry = CryptoMarketRegistry(client=client)
-    data_engine = CryptoMarketDataEngine(client=client)
+    binance_client = BinanceClient()
+    registry = CryptoMarketRegistry(binance_client=binance_client)
+    data_engine = CryptoMarketDataEngine(binance_client=binance_client)
     regime_agent = CryptoRegimeAgent()
     strategy_team = CryptoStrategyTeam()
     consensus_engine = CryptoConsensusEngine()
     opportunity_scorer = CryptoOpportunityScorer()
     health_mgr = GlobalHealthManager()
 
-    await client.connect()
-
     active_symbols = await registry.discover_markets()
     if not active_symbols:
         logger.error("[SYSTEM] No active cryptocurrency symbols discovered! Exiting.")
-        await client.disconnect()
         return
 
     monitored_symbols = active_symbols[:config.max_markets_to_watch]
-    logger.info(f"[SYSTEM] Monitored Active Crypto Markets ({len(monitored_symbols)}): {monitored_symbols}")
+    logger.info(f"[SYSTEM] Monitored Active Binance Crypto Markets ({len(monitored_symbols)}): {monitored_symbols}")
 
     await registry.discover_all_contracts(monitored_symbols)
 
@@ -362,9 +364,9 @@ async def run_bot(
 
     if show_opportunities_only:
         print_cross_market_opportunities_report(
-            monitored_symbols, client, data_engine, regime_agent, strategy_team, consensus_engine, opportunity_scorer, watchers
+            monitored_symbols, binance_client, data_engine, regime_agent, strategy_team, consensus_engine, opportunity_scorer, watchers
         )
-        await client.disconnect()
+        await binance_client.close()
         return
 
     if inspect_symbol:
@@ -380,35 +382,32 @@ async def run_bot(
             from main import print_strategy_inspection_report
             print_strategy_inspection_report(inspect_symbol, data_engine, regime_agent, strategy_team, w_health)
 
-        await client.disconnect()
+        await binance_client.close()
         return
 
-    # Subscribe live ticks
-    logger.info(f"[SYSTEM] Subscribing to live tick streams for {len(monitored_symbols)} active symbols...")
-    for sym in monitored_symbols:
-        def make_cb(symbol_name: str):
-            async def tick_callback(msg: dict):
-                try:
-                    if "tick" in msg:
-                        t = msg["tick"]
-                        price = float(t.get("quote", 0))
-                        epoch_t = float(t.get("epoch", time.time()))
-                        accepted = data_engine.process_tick(symbol_name, price, epoch_t)
-                        if accepted:
-                            rate = data_engine.get_ticks_per_minute(symbol_name)
-                            watchers[symbol_name].update_tick(price, epoch_t, rate)
-                            readiness = {tf: data_engine.readiness[symbol_name][tf].value for tf in data_engine.TIMEFRAMES_SEC}
-                            watchers[symbol_name].update_timeframe_readiness(readiness)
+    logger.info(f"[SYSTEM] Subscribing to Binance live kline feeds for {len(monitored_symbols)} symbols...")
+    async def _on_kline(msg: dict):
+        try:
+            data = msg.get("data", msg)
+            k = data.get("k", {})
+            sym = str(k.get("s", "")).upper()
+            if sym in watchers:
+                c_price = float(k.get("c", 0.0))
+                epoch_t = float(k.get("t", 0)) / 1000.0 if k.get("t") else time.time()
+                accepted = data_engine.process_tick(sym, c_price, epoch_t)
+                if accepted:
+                    rate = data_engine.get_ticks_per_minute(sym)
+                    watchers[sym].update_tick(c_price, epoch_t, rate)
+                    readiness = {tf: data_engine.readiness[sym][tf].value for tf in data_engine.TIMEFRAMES_SEC}
+                    watchers[sym].update_timeframe_readiness(readiness)
+                    _, mtf_res, quality_score = analyze_symbol_intelligence(sym, data_engine, regime_agent)
+                    watchers[sym].update_intelligence(mtf_res, quality_score)
+        except Exception as err:
+            logger.debug(f"Kline feed error: {err}")
 
-                            tf_results, mtf_res, quality_score = analyze_symbol_intelligence(symbol_name, data_engine, regime_agent)
-                            watchers[symbol_name].update_intelligence(mtf_res, quality_score)
-                except Exception as err:
-                    logger.error(f"[SYSTEM][{symbol_name}] Exception in tick callback: {err}")
-                    watchers[symbol_name].error_count += 1
-            return tick_callback
-
-        cb = make_cb(sym)
-        await client.subscribe({"ticks": sym}, cb)
+    stream_task = asyncio.create_task(
+        binance_client.stream_klines(monitored_symbols, ["1m"], _on_kline)
+    )
 
     logger.info("[SYSTEM] Stage 5 Multi-Agent Consensus & Opportunity Engine active. Monitoring radar...")
     start_run_time = time.time()
@@ -416,7 +415,7 @@ async def run_bot(
         while True:
             await asyncio.sleep(5)
             for sym, w in watchers.items():
-                w.evaluate_health(is_ws_connected=(client.state in (ConnectionState.CONNECTED, ConnectionState.AUTHENTICATED)))
+                w.evaluate_health(is_ws_connected=binance_client.is_connected)
                 tf_results, mtf_res, quality_score = analyze_symbol_intelligence(sym, data_engine, regime_agent)
                 w.update_intelligence(mtf_res, quality_score)
 
@@ -426,39 +425,40 @@ async def run_bot(
     except asyncio.CancelledError:
         logger.info("[SYSTEM] Shutdown requested...")
     finally:
+        stream_task.cancel()
         print_terminal_intelligence_radar(
-            health_mgr, client, watchers, strategy_team, consensus_engine, opportunity_scorer, data_engine, regime_agent
+            health_mgr, binance_client, watchers, strategy_team, consensus_engine, opportunity_scorer, data_engine, regime_agent
         )
-        await client.disconnect()
+        await binance_client.close()
         logger.info("[SYSTEM] Stage 5 run complete.")
 
 
 async def run_stream_certification(seconds: int = 300):
-    """Monitor continuous crypto tick stream liveness for certification window."""
-    logger.info(f"[SYSTEM] Starting Deriv Crypto Live Stream Certification for {seconds}s window...")
-    client = DerivClient()
-    registry = CryptoMarketRegistry(client=client)
+    """Monitor continuous crypto stream liveness for certification window."""
+    logger.info(f"[SYSTEM] Starting Binance Crypto Live Stream Certification for {seconds}s window...")
+    binance_client = BinanceClient()
+    registry = CryptoMarketRegistry(binance_client=binance_client)
     certifier = LiveStreamCertifier(min_live_ticks=5, max_seconds_since_tick=15.0, min_observation_window_sec=30.0)
 
-    await client.connect()
     active_symbols = await registry.discover_markets()
     monitored_symbols = active_symbols[:config.max_markets_to_watch]
 
     for sym in monitored_symbols:
         certifier.record_subscription_request(sym)
-        def make_cb(symbol_name: str):
-            async def tick_cb(msg: dict):
-                if "tick" in msg:
-                    certifier.record_live_tick(symbol_name)
-            return tick_cb
-        
-        res = await client.request({"ticks": sym, "subscribe": 1})
-        certifier.record_subscription_response(sym, res)
-        if "subscription" in res:
-            cb = make_cb(sym)
-            client.active_subscriptions[str(res["subscription"]["id"])]["callback"] = cb
+        certifier.record_subscription_response(sym, {"status": "SUBSCRIBED", "symbol": sym})
 
-    logger.info(f"[SYSTEM] Monitoring {len(monitored_symbols)} crypto tick streams for {seconds} seconds...")
+    async def _on_cert_kline(msg: dict):
+        data = msg.get("data", msg)
+        k = data.get("k", {})
+        sym = str(k.get("s", "")).upper()
+        if sym in monitored_symbols:
+            certifier.record_live_tick(sym)
+
+    stream_task = asyncio.create_task(
+        binance_client.stream_klines(monitored_symbols, ["1m"], _on_cert_kline)
+    )
+
+    logger.info(f"[SYSTEM] Monitoring {len(monitored_symbols)} Binance kline streams for {seconds} seconds...")
     start_t = time.time()
     try:
         while (time.time() - start_t) < seconds:
@@ -467,21 +467,21 @@ async def run_stream_certification(seconds: int = 300):
     except asyncio.CancelledError:
         pass
     finally:
+        stream_task.cancel()
         report = certifier.generate_certification_report()
         print("\n=========================================================================================")
-        print("CRYPTO LIVE STREAM CERTIFICATION REPORT (STAGE 5.5)")
+        print("BINANCE LIVE STREAM CERTIFICATION REPORT (STAGE 5.5)")
         print("=========================================================================================")
         print(f"Monitored Symbols:  {report['total_monitored']}")
         print(f"Certified Streams:  {report['certified']}")
         print(f"Receiving Streams:  {report['receiving']}")
         print(f"History-Only/Stale: {report['history_only'] + report['failed_or_stale']}")
         print("-----------------------------------------------------------------------------------------")
-        print(f"{'SYMBOL':<10} {'SUBSCRIPTION':<14} {'TICKS':<8} {'TICKS/MIN':<10} {'LAST TICK':<10} {'STREAM AGE':<12} {'STATUS'}")
+        print(f"{'SYMBOL':<12} {'TICKS':<8} {'TICKS/MIN':<10} {'LAST TICK':<10} {'STREAM AGE':<12} {'STATUS'}")
         print("-----------------------------------------------------------------------------------------")
         for sym, data in report["streams"].items():
             print(
-                f"{sym:<10} "
-                f"{data['subscription_id']:<14} "
+                f"{sym:<12} "
                 f"{data['ticks_received']:<8} "
                 f"{data['ticks_per_min']:<10.1f} "
                 f"{data['seconds_since_live_tick']:<10.1f} "
@@ -489,34 +489,28 @@ async def run_stream_certification(seconds: int = 300):
                 f"{data['certification']}"
             )
         print("=========================================================================================\n")
-        await client.disconnect()
+        await binance_client.close()
 
 
 async def run_capability_matrix():
     """Query and render runtime market data & contract capability report."""
-    logger.info("[SYSTEM] Discovering dynamic crypto market and contract capabilities...")
-    client = DerivClient()
-    registry = CryptoMarketRegistry(client=client)
-    await client.connect()
+    logger.info("[SYSTEM] Discovering dynamic Binance crypto market and contract capabilities...")
+    binance_client = BinanceClient()
+    registry = CryptoMarketRegistry(binance_client=binance_client)
     symbols = await registry.discover_markets()
     await registry.discover_all_contracts(symbols[:config.max_markets_to_watch])
     report = registry.generate_capability_matrix_report()
     
     print("\n=========================================================================================")
-    print("CRYPTO MARKET & CONTRACT CAPABILITY MATRIX REPORT (STAGE 5.5)")
+    print("BINANCE MARKET & CONTRACT CAPABILITY MATRIX REPORT")
     print("=========================================================================================")
     for sym, cap in report.items():
         print(f"MARKET: {sym} ({cap['display_name']}) | Status: {cap['status']}")
         print(f"  Data Capabilities:    Hist: {cap['market_data_capability']['historical_data']} | Live: {cap['market_data_capability']['live_ticks']} | Candles: {cap['market_data_capability']['candles']}")
-        print(f"  Trading Capabilities: Status: {cap['trading_capability']['status']} | Contracts Count: {cap['trading_capability']['supported_contracts_count']}")
-        if isinstance(cap['trading_capability']['contracts'], list):
-            for c in cap['trading_capability']['contracts']:
-                print(f"    - Contract: {c['contract_type']:<12} ({c['display_name']}) | Min: {c['min_duration']} Max: {c['max_duration']}")
-        else:
-            print(f"    - Contracts: UNKNOWN")
+        print(f"  Trading Capabilities: Status: {cap['trading_capability']['status']} | Contracts: {cap['trading_capability']['contracts']}")
         print("-----------------------------------------------------------------------------------------")
     print("=========================================================================================\n")
-    await client.disconnect()
+    await binance_client.close()
 
 
 async def run_proposal_inspection(symbol: str):
@@ -660,42 +654,38 @@ def load_baseline_calibrator() -> ProbabilityCalibrator:
 
 
 async def run_paper_trading(duration_seconds: int = 60):
-    """Run paper trading engine loop with real proposal pricing, risk management, and persistent trade journal."""
-    logger.info("[SYSTEM] Initializing Deriv Crypto AI Bot Stage 6 Paper Trading Engine...")
+    """Run paper trading engine loop with native Binance Spot/Futures paper execution and trade journal."""
+    logger.info("[SYSTEM] Initializing Binance Crypto AI Bot Stage 6 Paper Trading Engine...")
     config.verify_safety_lock()
 
-    client = DerivClient()
-    registry = CryptoMarketRegistry(client=client)
-    data_engine = CryptoMarketDataEngine(client=client)
+    binance_client = BinanceClient()
+    registry = CryptoMarketRegistry(binance_client=binance_client)
+    data_engine = CryptoMarketDataEngine(binance_client=binance_client)
     regime_agent = CryptoRegimeAgent()
     strategy_team = CryptoStrategyTeam()
     consensus_engine = CryptoConsensusEngine()
     opportunity_scorer = CryptoOpportunityScorer()
     health_mgr = GlobalHealthManager()
 
-    # Stage 6 Infrastructure
-    proposal_engine = DerivProposalEngine(client=client, default_stake=10.0, currency="USD")
-    calibrator = load_baseline_calibrator()
-    ev_engine = ExpectedValueEngine(ev_safety_margin=0.03, min_probability_edge=0.03)
     risk_manager = CryptoRiskManager(initial_balance=1000.0)
     trade_journal = CryptoTradeJournal("config/trade_journal.db")
 
-    paper_engine = CryptoPaperTradeEngine(
-        proposal_engine=proposal_engine,
-        calibrator=calibrator,
-        ev_engine=ev_engine,
+    paper_engine = BinancePaperTradeEngine(
         risk_manager=risk_manager,
         trade_journal=trade_journal,
         min_opportunity_score=50.0,
     )
 
-    await client.connect()
     active_symbols = await registry.discover_markets()
     monitored_symbols = active_symbols[:config.max_markets_to_watch]
     await registry.discover_all_contracts(monitored_symbols)
 
     watchers: Dict[str, CryptoWatcher] = {sym: CryptoWatcher(sym) for sym in monitored_symbols}
-    await data_engine.preload_historical_candles(monitored_symbols, timeframes=["1m", "5m", "15m", "30m", "1h", "4h"], count=100)
+    await data_engine.preload_historical_candles(
+        monitored_symbols,
+        timeframes=["1m", "5m", "15m", "30m", "1h", "4h"],
+        count=100
+    )
 
     for sym in monitored_symbols:
         df_1m = data_engine.get_dataframe(sym, "1m")
@@ -706,9 +696,8 @@ async def run_paper_trading(duration_seconds: int = 60):
         _, mtf_res, quality_score = analyze_symbol_intelligence(sym, data_engine, regime_agent)
         watchers[sym].update_intelligence(mtf_res, quality_score)
 
-    logger.info(f"[SYSTEM] Stage 6 Paper Trading active. Monitoring {len(monitored_symbols)} crypto markets for {duration_seconds}s...")
+    logger.info(f"[SYSTEM] Stage 6 Paper Trading active. Monitoring {len(monitored_symbols)} Binance markets for {duration_seconds}s...")
 
-    # Session Manager (Stage 7) & Telegram Notifier
     from src.analytics.session_manager import ForwardTestSessionManager
     from src.utils.telegram_notifier import TelegramNotifier
     session_mgr = ForwardTestSessionManager("config/test_sessions.db")
@@ -716,23 +705,46 @@ async def run_paper_trading(duration_seconds: int = 60):
     telegram = TelegramNotifier()
 
     if telegram.enabled:
-        telegram.notify_startup(monitored_symbols, session.config_hash)
+        telegram.notify_startup(monitored_symbols, session.config_hash, balance=risk_manager.balance)
+
+    # Start live kline streaming in background
+    async def _on_paper_kline(msg: dict):
+        try:
+            data = msg.get("data", msg)
+            k = data.get("k", {})
+            sym = str(k.get("s", "")).upper()
+            if sym in watchers:
+                c_price = float(k.get("c", 0.0))
+                epoch_t = float(k.get("t", 0)) / 1000.0 if k.get("t") else time.time()
+                accepted = data_engine.process_tick(sym, c_price, epoch_t)
+                if accepted:
+                    rate = data_engine.get_ticks_per_minute(sym)
+                    watchers[sym].update_tick(c_price, epoch_t, rate)
+                    readiness = {tf: data_engine.readiness[sym][tf].value for tf in data_engine.TIMEFRAMES_SEC}
+                    watchers[sym].update_timeframe_readiness(readiness)
+                    _, mtf_res, quality_score = analyze_symbol_intelligence(sym, data_engine, regime_agent)
+                    watchers[sym].update_intelligence(mtf_res, quality_score)
+        except Exception as err:
+            logger.debug(f"Kline feed error: {err}")
+
+    stream_task = asyncio.create_task(
+        binance_client.stream_klines(monitored_symbols, ["1m"], _on_paper_kline)
+    )
 
     start_time = time.time()
     try:
-        while (time.time() - start_time) < duration_seconds:
+        while duration_seconds <= 0 or (time.time() - start_time) < duration_seconds:
             await asyncio.sleep(3)
 
-            current_spots = {}
+            current_spots: Dict[str, float] = {}
             for sym, w in watchers.items():
-                is_connected = (client.state in (ConnectionState.CONNECTED, ConnectionState.AUTHENTICATED) or config.dry_run)
-                w.evaluate_health(is_ws_connected=is_connected)
+                w.evaluate_health(is_ws_connected=binance_client.is_connected)
                 _, mtf_res, quality_score = analyze_symbol_intelligence(sym, data_engine, regime_agent)
                 w.update_intelligence(mtf_res, quality_score)
 
                 df_1m = data_engine.get_dataframe(sym, "1m")
-                if not df_1m.empty:
-                    spot_price = float(df_1m.iloc[-1]["close"])
+                spot_price = float(df_1m.iloc[-1]["close"]) if not df_1m.empty else 0.0
+                if spot_price > 0:
                     current_spots[sym] = spot_price
                     w.update_tick(spot_price)
 
@@ -743,27 +755,28 @@ async def run_paper_trading(duration_seconds: int = 60):
 
                 # Evaluate Stage 6 Paper Trade Funnel
                 is_live_ready = (w.state == WatcherState.HEALTHY or w.live_stream_ready or config.dry_run)
-                avail_contracts = list(registry.contract_capabilities.get(sym, {}).keys()) or ["CALL", "PUT"]
-
-                trade_rec = await paper_engine.evaluate_and_execute(
-                    opportunity=op,
-                    live_ready=is_live_ready,
-                    available_contracts=avail_contracts,
-                )
-                if trade_rec and trade_rec.record_type == "PAPER_TRADE" and telegram.enabled:
-                    telegram.notify_paper_trade(
-                        record_id=trade_rec.record_id,
-                        symbol=trade_rec.symbol,
-                        direction=trade_rec.direction,
-                        contract_type=trade_rec.contract_type,
-                        stake=trade_rec.stake,
-                        payout=trade_rec.payout,
-                        score=trade_rec.opportunity_score,
-                        ev=trade_rec.ev,
+                if spot_price > 0:
+                    trade_rec = await paper_engine.evaluate_and_execute(
+                        opportunity=op,
+                        spot_price=spot_price,
+                        live_ready=is_live_ready,
+                        market_type="SPOT",
                     )
+                    if trade_rec and trade_rec.record_type == "PAPER_TRADE" and telegram.enabled:
+                        telegram.notify_paper_trade(
+                            record_id=trade_rec.record_id,
+                            symbol=trade_rec.symbol,
+                            direction=trade_rec.direction,
+                            contract_type=trade_rec.contract_type,
+                            stake=trade_rec.stake,
+                            payout=trade_rec.payout,
+                            score=trade_rec.opportunity_score,
+                            ev=trade_rec.ev,
+                            balance=risk_manager.balance,
+                        )
 
-            # Check and settle paper trades
-            settled = paper_engine.check_and_settle_trades(current_spots)
+            # Check and settle paper positions
+            settled = paper_engine.check_and_settle_positions(current_spots)
             if settled and telegram.enabled:
                 for s_rec in settled:
                     telegram.notify_settlement(
@@ -773,11 +786,13 @@ async def run_paper_trading(duration_seconds: int = 60):
                         pnl=s_rec.pnl,
                         spot_entry=s_rec.spot_entry,
                         spot_exit=s_rec.spot_exit or 0.0,
+                        balance=risk_manager.balance,
                     )
 
     except asyncio.CancelledError:
         pass
     finally:
+        stream_task.cancel()
         journal_summary = trade_journal.get_summary()
         status_counts = journal_summary.get("status_counts", {})
         wins_count = status_counts.get("WON", 0)
@@ -805,16 +820,300 @@ async def run_paper_trading(duration_seconds: int = 60):
             )
 
         print("\n=========================================================================================")
-        print("STAGE 7 FORWARD TESTING SESSION SUMMARY REPORT")
+        print("BINANCE PAPER TRADING SESSION SUMMARY REPORT")
         print("=========================================================================================")
         print(f"Session ID:           {session.session_id} | Config Hash: {session.config_hash}")
         print(f"Paper Balance:        ${risk_manager.balance:.2f} (Peak: ${risk_manager.peak_balance:.2f})")
         print(f"Realized Paper PnL:   ${journal_summary['total_paper_pnl']:.2f}")
         print(f"Total Journal Records:{journal_summary['total_records']}")
         print(f"Status Breakdown:     {journal_summary['status_counts']}")
-        print(f"Open Positions:       {len(risk_manager.open_positions)}")
+        print(f"Open Positions:       {len(paper_engine.open_positions)}")
         print("=========================================================================================\n")
-        await client.disconnect()
+        await binance_client.close()
+
+
+async def run_live_trading(
+    duration_seconds: int = 3600,
+    market_type: str = "SPOT",
+    max_stake_usd: float = 20.0,
+    quote_asset: str = "USDT",
+):
+    """
+    Binance Live Trading Engine.
+
+    Runs the full multi-agent consensus pipeline and routes qualified
+    opportunities through BinanceOrderExecutor for real SPOT or FUTURES orders.
+    """
+    logger.info(
+        f"[SYSTEM] Initialising Binance LIVE Trading Engine | "
+        f"market={market_type} | max_stake=${max_stake_usd:.2f} | duration={duration_seconds}s"
+    )
+    config.verify_safety_lock()
+
+    if not config.is_live_mode:
+        logger.error(
+            "[LIVE_TRADING] Startup aborted: DRY_RUN or LIVE_TRADING flags are not set correctly. "
+            "Set DRY_RUN=false and LIVE_TRADING=true in .env"
+        )
+        return
+
+    # ── Infrastructure ────────────────────────────────────────────────────────
+    binance_client = BinanceClient()
+    registry = CryptoMarketRegistry(binance_client=binance_client)
+    data_engine = CryptoMarketDataEngine(binance_client=binance_client)
+    regime_agent = CryptoRegimeAgent()
+    strategy_team = CryptoStrategyTeam()
+    consensus_engine = CryptoConsensusEngine()
+    opportunity_scorer = CryptoOpportunityScorer()
+    trade_journal = CryptoTradeJournal("config/trade_journal.db")
+    risk_manager = CryptoRiskManager(initial_balance=1000.0)
+
+    # ── Binance Live Executor ─────────────────────────────────────────────────
+    executor = BinanceOrderExecutor(
+        market_type=market_type,
+        max_stake_cap_usd=max_stake_usd,
+        allow_live_execution=True,
+    )
+
+    if not executor.is_operational():
+        logger.error(f"[LIVE_TRADING] Executor not operational: {executor.status_summary()}")
+        return
+
+    logger.info(f"[LIVE_TRADING] Executor ready: {executor.status_summary()}")
+
+    from src.utils.telegram_notifier import TelegramNotifier
+    telegram = TelegramNotifier()
+
+    live_bal = executor.fetch_quote_balance(quote_asset) or 0.0
+    if telegram.enabled:
+        telegram.notify_alert(
+            title="🟢 BINANCE LIVE TRADING STARTED",
+            message=(
+                f"Mode: {market_type} | Max Stake: ${max_stake_usd:.2f} | "
+                f"Duration: {duration_seconds}s | Balance: ${live_bal:.2f} {quote_asset}"
+            ),
+            level="INFO",
+        )
+
+    # ── Market Discovery & Warmup ─────────────────────────────────────────────
+    active_symbols = await registry.discover_markets()
+    if not active_symbols:
+        logger.error("[LIVE_TRADING] No active markets discovered. Aborting.")
+        return
+
+    monitored_symbols = active_symbols[:config.max_markets_to_watch]
+    await registry.discover_all_contracts(monitored_symbols)
+    watchers: Dict[str, CryptoWatcher] = {sym: CryptoWatcher(sym) for sym in monitored_symbols}
+    await data_engine.preload_historical_candles(
+        monitored_symbols, timeframes=["1m", "5m", "15m", "30m", "1h", "4h"], count=100
+    )
+
+    for sym in monitored_symbols:
+        df_1m = data_engine.get_dataframe(sym, "1m")
+        if not df_1m.empty:
+            watchers[sym].update_tick(float(df_1m.iloc[-1]["close"]))
+        readiness_map = {tf: data_engine.readiness[sym][tf].value for tf in data_engine.TIMEFRAMES_SEC}
+        watchers[sym].update_timeframe_readiness(readiness_map)
+        _, mtf_res, quality_score = analyze_symbol_intelligence(sym, data_engine, regime_agent)
+        watchers[sym].update_intelligence(mtf_res, quality_score)
+
+    # ── Subscribe Live Feeds ──────────────────────────────────────────────────
+    async def _on_live_kline(msg: dict):
+        try:
+            data = msg.get("data", msg)
+            k = data.get("k", {})
+            sym = str(k.get("s", "")).upper()
+            if sym in watchers:
+                c_price = float(k.get("c", 0.0))
+                epoch_t = float(k.get("t", 0)) / 1000.0 if k.get("t") else time.time()
+                accepted = data_engine.process_tick(sym, c_price, epoch_t)
+                if accepted:
+                    rate = data_engine.get_ticks_per_minute(sym)
+                    watchers[sym].update_tick(c_price, epoch_t, rate)
+                    readiness = {
+                        tf: data_engine.readiness[sym][tf].value
+                        for tf in data_engine.TIMEFRAMES_SEC
+                    }
+                    watchers[sym].update_timeframe_readiness(readiness)
+                    _, mtf_res, quality_score = analyze_symbol_intelligence(
+                        sym, data_engine, regime_agent
+                    )
+                    watchers[sym].update_intelligence(mtf_res, quality_score)
+        except Exception as err:
+            logger.error(f"[LIVE_TRADING] Kline callback error: {err}")
+
+    stream_task = asyncio.create_task(
+        binance_client.stream_klines(monitored_symbols, ["1m"], _on_live_kline)
+    )
+
+    logger.info(
+        f"[LIVE_TRADING] 🟢 Live engine running | "
+        f"{len(monitored_symbols)} symbols | {duration_seconds}s session"
+    )
+
+    start_time = time.time()
+    live_trade_count = 0
+
+    try:
+        while duration_seconds <= 0 or (time.time() - start_time) < duration_seconds:
+            await asyncio.sleep(5)
+
+            if executor.kill_switch_active:
+                logger.critical(
+                    f"[LIVE_TRADING] Kill switch active: {executor.kill_switch_reason}. Halting."
+                )
+                break
+
+            current_spots: Dict[str, float] = {}
+
+            for sym, w in watchers.items():
+                w.evaluate_health(is_ws_connected=binance_client.is_connected)
+                _, mtf_res, quality_score = analyze_symbol_intelligence(sym, data_engine, regime_agent)
+                w.update_intelligence(mtf_res, quality_score)
+
+                df_1m = data_engine.get_dataframe(sym, "1m")
+                if df_1m.empty:
+                    continue
+
+                spot_price = float(df_1m.iloc[-1]["close"])
+                current_spots[sym] = spot_price
+                w.update_tick(spot_price)
+
+                # ── Stage 5 pipeline ─────────────────────────────────────────
+                signals, consensus, op = evaluate_market_stage5(
+                    sym, data_engine, regime_agent, strategy_team,
+                    consensus_engine, opportunity_scorer, w.get_health_status_dict()
+                )
+
+                # ── Live execution gate checks ────────────────────────────────
+                is_live_ready = w.state == WatcherState.HEALTHY or w.live_stream_ready
+                if not is_live_ready:
+                    continue
+
+                direction = str(
+                    op.consensus.direction
+                    if hasattr(op, "consensus") and hasattr(op.consensus, "direction")
+                    else getattr(op, "direction", "NEUTRAL")
+                )
+                if direction in ("CONFLICTED", "NEUTRAL", "ABSTAIN", "NO_CONSENSUS"):
+                    continue
+
+                # Higher bar for live vs paper (60 vs 50)
+                if op.opportunity_score < 60.0:
+                    continue
+
+                # Skip if position already open on this Binance symbol
+                if sym in executor.open_positions:
+                    continue
+
+                # ── Risk manager evaluation ───────────────────────────────────
+                risk_decision = risk_manager.evaluate_trade_risk(sym)
+                if not risk_decision.approved:
+                    logger.info(
+                        f"[LIVE_TRADING] {sym} risk vetoed: {risk_decision.rejection_reason}"
+                    )
+                    continue
+
+                stake = min(risk_decision.position_size, max_stake_usd)
+                side = "BUY" if direction == "BULLISH" else "SELL"
+                record_id = f"live_{int(time.time())}_{sym[:6]}"
+
+                logger.info(
+                    f"[LIVE_TRADING] → {side} {sym} | "
+                    f"score={op.opportunity_score:.1f} | stake=${stake:.2f} | price={spot_price:.4f}"
+                )
+
+                order_result: BinanceOrderResult = await executor.execute_market_order(
+                    symbol        = sym,
+                    side          = side,
+                    stake_usd     = stake,
+                    current_price = spot_price,
+                    direction     = direction,
+                    record_id     = record_id,
+                    quote_asset   = quote_asset,
+                )
+
+                if order_result.is_success:
+                    live_trade_count += 1
+                    risk_manager.record_pnl(-order_result.quote_qty)
+
+                    jrec = JournalRecord(
+                        record_id             = record_id,
+                        record_type           = "LIVE_TRADE",
+                        timestamp             = order_result.transact_time,
+                        symbol                = sym,
+                        direction             = direction,
+                        contract_type         = f"BINANCE_{side}",
+                        duration              = 0,
+                        duration_unit         = "m",
+                        stake                 = order_result.quote_qty,
+                        ask_price             = order_result.quote_qty,
+                        payout                = 0.0,
+                        spot_entry            = order_result.avg_fill_price,
+                        opportunity_score     = op.opportunity_score,
+                        calibrated_probability= 0.0,
+                        ev                    = 0.0,
+                        status                = "OPEN",
+                        pnl                   = 0.0,
+                    )
+                    trade_journal.log_record(jrec)
+
+                    if telegram.enabled:
+                        telegram.notify_alert(
+                            title=f"🟢 LIVE FILL: {sym}",
+                            message=(
+                                f"{side} {order_result.quantity:.6f} @ ${order_result.avg_fill_price:.4f} | "
+                                f"Quote: ${order_result.quote_qty:.2f} | "
+                                f"Fee: {order_result.commission:.6f} {order_result.commission_asset} | "
+                                f"Score: {op.opportunity_score:.1f} | "
+                                f"Balance: ${order_result.balance_after or 0:.2f} {quote_asset}"
+                            ),
+                            level="INFO",
+                        )
+                    logger.info(
+                        f"[LIVE_TRADING] ✅ Filled orderId={order_result.order_id} | "
+                        f"{sym} {side} {order_result.quantity:.6f} @ ${order_result.avg_fill_price:.4f}"
+                    )
+
+                else:
+                    logger.error(
+                        f"[LIVE_TRADING] ❌ Order failed: {sym} | {order_result.error_message}"
+                    )
+                    if order_result.status == "BLOCKED" and "CREDENTIALS" in (order_result.error_message or ""):
+                        executor.trigger_kill_switch("Credentials missing — halting to prevent runaway loop.")
+
+    except asyncio.CancelledError:
+        logger.info("[LIVE_TRADING] Session cancelled by signal.")
+    finally:
+        stream_task.cancel()
+        final_balance = executor.fetch_quote_balance(quote_asset) or 0.0
+        session_duration = time.time() - start_time
+
+        print("\n=========================================================================================")
+        print("BINANCE LIVE TRADING SESSION SUMMARY")
+        print("=========================================================================================")
+        print(f"Market Type:          {market_type}")
+        print(f"Session Duration:     {session_duration:.0f}s")
+        print(f"Live Trades Executed: {live_trade_count}")
+        print(f"Open Positions:       {len(executor.open_positions)}")
+        print(f"Kill Switch Active:   {executor.kill_switch_active}")
+        if executor.kill_switch_reason:
+            print(f"Kill Switch Reason:   {executor.kill_switch_reason}")
+        print(f"Final {quote_asset} Balance:  ${final_balance:.2f}")
+        print("=========================================================================================\n")
+
+        if telegram.enabled:
+            telegram.notify_alert(
+                title="🔴 BINANCE LIVE SESSION ENDED",
+                message=(
+                    f"Duration: {session_duration:.0f}s | "
+                    f"Trades: {live_trade_count} | "
+                    f"Balance: ${final_balance:.2f} {quote_asset}"
+                ),
+                level="INFO",
+            )
+        await binance_client.close()
+        logger.info("[LIVE_TRADING] Session complete.")
 
 
 def print_performance_report(period: str = "all"):
@@ -1169,6 +1468,38 @@ def main():
             print("\n[SYSTEM] Paper trading loop cancelled by user.")
         return
 
+    if "--live" in args:
+        idx = args.index("--live")
+        sec = 3600
+        mtype = "FUTURES" if "futures" in [a.lower() for a in args] else "SPOT"
+        if idx + 1 < len(args) and not args[idx + 1].startswith("--"):
+            try:
+                sec = int(args[idx + 1])
+            except ValueError:
+                sec = 3600
+        try:
+            asyncio.run(run_live_trading(duration_seconds=sec, market_type=mtype, max_stake_usd=20.0))
+        except KeyboardInterrupt:
+            print("\n[SYSTEM] Live trading session cancelled by user.")
+        return
+
+    if "--live-status" in args:
+        executor = BinanceOrderExecutor(
+            market_type="SPOT",
+            max_stake_cap_usd=20.0,
+            allow_live_execution=True,
+        )
+        status = executor.status_summary()
+        print("\n=========================================================================================")
+        print("BINANCE EXECUTOR STATUS")
+        print("=========================================================================================")
+        for k, v in status.items():
+            print(f"  {k:<28} {v}")
+        bal = executor.fetch_quote_balance("USDT")
+        print(f"  {chr(39)}USDT Balance{chr(39):<28} ${bal:.2f}" if bal is not None else "  Could not fetch USDT balance - check API key permissions.")
+        print("=========================================================================================\n")
+        return
+
     if "--inspect-proposal" in args:
         idx = args.index("--inspect-proposal")
         if idx + 1 < len(args):
@@ -1212,11 +1543,11 @@ def main():
             inspect_type = "strategies"
     elif "--opportunities" in args:
         show_opps = True
-    elif len(args) > 0:
-        try:
-            duration = int(args[0])
-        except ValueError:
-            duration = 15
+
+    for a in args:
+        if a.isdigit():
+            duration = int(a)
+            break
 
     try:
         asyncio.run(run_bot(

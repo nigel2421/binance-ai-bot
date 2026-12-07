@@ -84,21 +84,24 @@ class DerivClient:
         is_v2_pat = self.api_token.startswith("pat_") or not is_legacy_app_id(self.app_id)
 
         if is_v2_pat and self.api_token:
-            logger.info(f"[API] Resolving Deriv v2 REST OTP WebSocket URL for app_id={self.app_id}...")
+            auth_mode = "real" if getattr(config, "live_trading", False) and not getattr(config, "dry_run", True) else "demo"
+            logger.info(f"[API] Resolving Deriv v2 REST OTP WebSocket URL for app_id={self.app_id} (mode={auth_mode})...")
             try:
                 endpoint, account_info = await asyncio.to_thread(
                     resolve_authenticated_ws_url,
                     self.app_id,
                     self.api_token,
-                    mode="demo",
+                    mode=auth_mode,
                     api_base=getattr(config, "deriv_api_base", "https://api.derivws.com")
                 )
                 logger.info(f"[API] Resolved v2 OTP endpoint for account {account_info.get('account_id')}: {endpoint}")
             except Exception as err:
                 logger.error(f"[API] Failed to resolve v2 OTP URL: {err}. Falling back to default ws URL.")
-                endpoint = f"{self.ws_url.rstrip('/')}?app_id={self.app_id}"
+                numeric_app_id = self.app_id if is_legacy_app_id(self.app_id) else "1089"
+                endpoint = f"{self.ws_url.rstrip('/')}?app_id={numeric_app_id}"
         else:
-            endpoint = f"{self.ws_url.rstrip('/')}?app_id={self.app_id}"
+            numeric_app_id = self.app_id if is_legacy_app_id(self.app_id) else "1089"
+            endpoint = f"{self.ws_url.rstrip('/')}?app_id={numeric_app_id}"
 
         logger.info(f"[API] Connecting to Deriv WebSocket: {endpoint}")
 
